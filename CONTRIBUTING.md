@@ -1,141 +1,134 @@
-# Contributing
+# Contributing to LiMusic for Android
 
-Thanks for wanting to help. This is a small project, so this is short.
+This repository is an unofficial community port of [LiMusic](https://github.com/SimoHypers/limusic)
+by SimoHypers, moved from desktop Tauri to Android. The desktop app is upstream: bugs that also
+happen in the desktop build belong in the [upstream issue tracker](https://github.com/SimoHypers/limusic/issues),
+not here. This tracker is for Android packaging, the Kotlin playback service, Android-specific Rust
+stubs, and mobile UI behaviour.
 
-## Getting set up
+The technical reference for this port is [ANDROID.md](ANDROID.md). Read it before changing anything
+under `src-tauri/gen/android/` or `src-tauri/src/android/`. [README.md](README.md) covers installing
+and the known limitations.
 
-Prerequisites and the build are in the [README](README.md#building-from-source).
-Windows and macOS specifics live in [docs/BUILD-PLATFORMS.md](docs/BUILD-PLATFORMS.md).
+## Set up
 
-Run the app with hot reload:
+You need:
 
-```bash
-cargo tauri dev
+- Rust (a GNU or MSVC host toolchain is fine)
+- JDK 17
+- Android SDK with platform 36
+- Android NDK r27
+- Node 20+
+- pnpm 10
+
+From the repository root, build the release APK with one command:
+
+```powershell
+.\scripts\build-android.ps1
 ```
 
-That is `cargo tauri`, not `pnpm tauri`: the CLI is the Rust one
-(`cargo install tauri-cli`), and `ui/package.json` has no tauri script.
+The script builds the SvelteKit SPA, then drives Gradle's `assembleArm64Release`, and leaves the APK
+at `src-tauri/gen/android/app/build/outputs/apk/arm64/release/app-arm64-release.apk`. The script uses
+this machine's toolchain paths when `JAVA_HOME`, `ANDROID_HOME` and `ANDROID_NDK_HOME` are not
+already set. If your SDK lives somewhere else, set those variables first. The manual Gradle and
+cargo equivalent is in [ANDROID.md](ANDROID.md#build).
+
+The release build is signed only when `src-tauri/gen/android/keystore.properties` and the keystore
+exist. Without them you get an unsigned release APK, which is fine for testing locally but will not
+install over a release build.
+
+### Hot reload
+
+For day-to-day work, with a device or emulator attached and the Tauri 2 CLI installed
+(`cargo install tauri-cli --version "^2"`):
+
+```bash
+cargo tauri android dev
+```
+
+That starts the Vite dev server and installs a debug build (`com.limusic.desktop.debug`). There is no
+`tauri` script in `ui/package.json`, so use the Rust CLI rather than `pnpm tauri`. Note that the
+release script does not go through `tauri android build`: on Windows the CLI wants to symlink
+`libapp_lib.so` into `jniLibs`, which needs Developer Mode, so this project's Gradle task copies it
+instead. If the dev command fails on that step, use the manual build in [ANDROID.md](ANDROID.md#build)
+and reinstall the APK. Frontend-only changes still reload normally once the app is running.
 
 ## Formatting
 
-Run it, don't fight it:
+Rust:
 
 ```bash
 cargo fmt --all
 ```
 
-`rustfmt.toml` is committed, so `cargo fmt` matches the existing style and
-should produce no changes outside the code you actually touched. If it wants to
-reformat files you never opened, something is wrong with the config rather than
-with you, so please open an issue instead of committing the churn.
+`rustfmt.toml` is committed, so a clean run changes only the code you touched. Keep formatting out of
+feature commits: a reformat of unrelated files buries the real change and makes review harder. If
+`cargo fmt` wants to rewrite files you never opened, open an issue instead of committing the churn.
 
-Keep formatting out of feature commits either way. A reformat of unrelated files
-buries the real change and makes review much harder.
-
-The frontend has no Prettier config, so switch off format-on-save for `ui/`
-rather than letting your editor restyle the files you open (quotes, trailing
-commas). Match the style of the file you are in.
+The frontend has no Prettier config and no formatter script. Turn off format-on-save for `ui/` rather
+than letting your editor restyle quotes, trailing commas and indentation across a file. Match the
+style of the file you are in, and keep diffs to the lines you actually changed.
 
 ## Tests
 
-```bash
-cargo test --all                                        # everything, no network
-cargo test -p limusic-app --lib -- --ignored --nocapture   # hits live lyrics APIs
-cd ui && pnpm check                                     # svelte-check + types
-```
-
-Tests that talk to the network are `#[ignore]`d so the default run works
-offline. If you touch a lyrics provider, run the ignored ones: a provider whose
-endpoint has changed returns "no lyrics" rather than an error, so it looks
-exactly like a track that simply has none.
-
-Live YouTube extraction checks are behind a feature flag instead, since they hit
-the network:
+No automated CI builds or tests the Android app, so run these yourself before opening a pull
+request:
 
 ```bash
-cargo test -p innertube --features integration-tests -- --nocapture
+cargo test --all
+cargo test -p limusic-app --lib -- --ignored --nocapture   # network: live lyrics APIs
+cd ui && pnpm check                                        # svelte-check + TypeScript
 ```
 
-Run these after changing the client list, the cipher, or anything in the resolve
-path. A failure usually means YouTube changed something rather than that your
-patch is wrong; `.github/workflows/stream-health.yml` runs them nightly and says
-what each one means.
+The default `cargo test --all` run is offline. Tests that hit a live service are `#[ignore]`d, so run
+the ignored set when you touch lyrics providers, stream resolution, or anything that talks to
+YouTube. A provider whose endpoint changed tends to return "no lyrics" instead of an error, which
+looks exactly like a track that has none.
 
-On macOS the test binaries link libmpv just like the app does, so they need the
-same `LIBRARY_PATH` as the build or they fail to link with
-`ld: library 'mpv' not found`:
-
-```bash
-export LIBRARY_PATH="$(brew --prefix)/lib:$LIBRARY_PATH"
-```
-
-See [docs/BUILD-PLATFORMS.md](docs/BUILD-PLATFORMS.md) for the rest of the macOS
-setup.
+`pnpm check` needs `pnpm install` in `ui/` first. If you change Svelte components or TypeScript
+types, this is the minimum check.
 
 ## Pull requests
 
-- **Target `dev`, not `master`.** Every change lands on `dev` first, and `master`
-  only moves when a release is cut from it. Branch from `dev` and pick it as the
-  base when you open the PR.
-- **Open from a branch, not your fork's `master`.** It keeps your default branch
-  clean and makes it much easier to take your changes.
-- **Changing how the app looks or behaves? Open an issue first.** Describe what
-  bothers you, with a screenshot, and wait until we agree on the change before
-  writing code. Most of the UI is the way it is on purpose, and a PR that
-  redesigns it unasked will probably be closed.
-- **One change per PR.** Unrelated changes in one PR can't be reviewed or merged
-  separately, so open one each.
-- **Say why.** For every change, the description says what problem it fixes,
-  not only what the code does.
-- **Say what you tested.** "Played five tracks, checked light and dark" is worth
-  more than a description of the code.
-- **Used AI to write the code? Say which model.** AI-assisted PRs are welcome,
-  but the description has to name the model that wrote the code (for example
-  "Claude Opus 5.5" or "GPT-5"), not just "AI". If an AI agent is opening the PR
-  itself, it should state its own model the same way.
+- Target `main` and branch from `main`. It is the only branch.
+- One change per pull request. Unrelated changes cannot be reviewed or reverted separately.
+- Say **why**, not only what the diff does. Link the issue if there is one.
+- Say what you tested: which device, which Android version, and whether you tested online, on mobile
+  data, and offline. "Played three tracks on a Pixel 8 / Android 15, then turned Wi-Fi off and
+  repeated it" is more useful than "tested".
+- Include a screenshot or screen recording for visible UI changes. Check it for personal data first.
+- Opening a pull request does not guarantee a review or a merge. This is a small project; a clear
+  description and a small diff are the best way to get one.
 
-## Translations
+## Signing keys and secrets
 
-Translations live in `ui/src/lib/locales/` as nested JSON, one file per language,
-with `en.json` as the source of truth.
+The release keystore (`src-tauri/gen/android/limusic-release.keystore`) and
+`src-tauri/gen/android/keystore.properties` are gitignored. They must **never** be committed, pasted
+into an issue or pull request, attached to a bug report, or shared with anyone. The same applies to
+the `LIMUSIC_STORE_PASSWORD`, `LIMUSIC_KEY_ALIAS` and `LIMUSIC_KEY_PASSWORD` values.
 
-**Use [Weblate](https://hosted.weblate.org/projects/limusic/) rather than editing
-the JSON by hand.** It shows you the English original beside each string, flags
-translations that went stale when the English changed, and opens the pull request
-for you. Hand-edited JSON tends to drift out of sync with `en.json` within a
-release or two.
+A YouTube session cookie is a password to your Google account. Never put a cookie, an OAuth token, an
+API key, or a full account identifier in a public issue, pull request, screenshot or log. If you
+think you have leaked a credential, revoke or rotate it first, then tell the maintainer through the
+private route in [SECURITY.md](SECURITY.md).
 
-Two things to know:
+Do not commit personal data either. Screenshots must not show your email address, real name, profile
+photo, subscriber count, or account identifiers. Crop them, or use an account you do not mind
+showing. The same goes for logs and database dumps.
 
-- Placeholders like `{count}` and `{playlist}` are substituted at runtime. Keep
-  them spelled exactly as they are in the English string; you can move them
-  around the sentence freely.
-- A missing key is not a bug. Anything a catalog does not have falls back to
-  English at runtime, so a partial translation is safe to ship.
+## AI-assisted contributions
 
-Adding a new language: Weblate creates the JSON file, then import it in
-`ui/src/lib/locales/index.ts` and add the locale to `LocaleId`, `LOCALES` and
-`translations` there so the picker offers it.
+AI-assisted contributions are welcome. Name the model that wrote the code in the pull request
+description, for example "Claude Sonnet 4.5" or "GPT-5.2", not just "AI". If an agent opens the pull
+request itself, it should state its own model the same way. You are responsible for reviewing and
+testing what the model produced, including licence and security implications.
 
-## House conventions
+## License
 
-- **Icons: [HugeIcons](https://hugeicons.com) only** (`@hugeicons/svelte` plus
-  `@hugeicons/core-free-icons`). Not Lucide, not a second icon set, not inline
-  SVGs.
-- **UI primitives: shadcn-svelte** before hand-rolling a component.
-- **The frontend never talks to YouTube.** Everything YouTube-shaped stays
-  behind the Rust command boundary; the UI goes through Tauri commands and
-  events only.
-- **Colours come from theme tokens** (`--foreground`, `--muted-foreground`, and
-  friends), never hardcoded hex or rgb. There are light and dark themes, and a
-  hardcoded white is invisible in half of them.
-- **Visual effects follow [docs/UI-PERFORMANCE.md](docs/UI-PERFORMANCE.md).**
-  Read it before adding a blur, shadow, hover animation or `backdrop-filter`.
-  Linux, Windows and macOS run three different webviews, and an effect that is
-  free on your machine can make the app lag on someone else's.
+LiMusic for Android is distributed under the GNU General Public License v3.0, inherited from the
+upstream project; the full text is in [LICENSE](LICENSE). By opening a pull request you agree that
+your contribution is licensed under the same terms. There is no separate CLA.
 
-## A note on scope
+## Security issues
 
-This talks to YouTube's private API and breaks whenever YouTube changes
-something. Anything extraction-related needs to be updatable: client versions in
-config rather than hardcoded, and graceful degradation when a step fails.
+Do not open a public issue for a security problem. Follow [SECURITY.md](SECURITY.md) instead.

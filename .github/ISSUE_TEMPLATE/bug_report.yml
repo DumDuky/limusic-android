@@ -1,48 +1,73 @@
 name: Something is broken
-description: Report a bug. Two questions, the rest is optional.
-labels: [bug]
+description: Report a bug in LiMusic for Android.
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Before filing, check the limitations and troubleshooting notes in
+        [ANDROID.md](https://github.com/DumDuky/limusic-android/blob/main/ANDROID.md).
+
+        **Do not paste cookies, OAuth tokens, keystore material, passwords, or full account
+        identifiers here.** A YouTube cookie is a password to your Google account. Remove personal
+        data from screenshots too.
+
   - type: textarea
     id: what
     attributes:
       label: What went wrong?
-      description: In your own words. What you did, and what the app did instead.
-      placeholder: I pressed play on a song and nothing happened, the bar at the bottom stayed empty.
+      description: What you did, and what the app did instead. A screenshot helps.
+      placeholder: I pressed play on a song and the player stayed empty.
     validations:
       required: true
 
   - type: dropdown
-    id: os
+    id: device_type
     attributes:
-      label: Which system?
+      label: Device type
       options:
-        - Linux
-        - Windows
-        - macOS
+        - Phone
+        - Foldable (unfolded)
+        - Foldable cover screen
+        - Tablet
+        - Other
     validations:
       required: true
 
   - type: input
     id: version
     attributes:
-      label: Which version of Limusic?
-      description: Settings, About tab. Skip this if you cannot find it.
-      placeholder: "0.4.6"
+      label: App version
+      description: Settings → About, or the APK filename you installed.
+      placeholder: "1.3.0"
+    validations:
+      required: true
 
-  - type: textarea
-    id: system
+  - type: input
+    id: device
     attributes:
-      label: System details
-      description: >
-        Settings, About tab, "Open the bug form" fills this in for you. Leave it blank if you
-        got here another way.
-      render: text
+      label: Device and Android version
+      placeholder: "Samsung SM-S731W, Android 15"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_source
+    attributes:
+      label: How did you install it?
+      options:
+        - GitHub release APK
+        - Built from source
+        - Other
+    validations:
+      required: false
 
   - type: textarea
     id: extra
     attributes:
       label: Anything else?
       description: >
-        All optional, whatever you have. A screenshot or a screen recording, your
-        Linux distro, how you installed Limusic, or anything the app printed in a
-        terminal. Drag images straight into this box.
+        Optional. Add a screenshot or screen recording (without personal data), and say whether it
+        happens on mobile data, on Wi-Fi, and offline, or only on one of them.
+      render: text
+    validations:
+      required: false

@@ -1,5 +1,11 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Question, or not sure it is a bug
-    url: https://github.com/SimoHypers/limusic/discussions
-    about: Ask here, no form to fill in.
+  - name: Known limitations and Android-specific behaviour
+    url: https://github.com/DumDuky/limusic-android/blob/main/ANDROID.md
+    about: Check this before reporting playback, sign-in, notification or Samsung battery issues.
+  - name: Bug in the upstream desktop app
+    url: https://github.com/SimoHypers/limusic/issues
+    about: This repository is an unofficial Android port. Desktop-only bugs belong upstream.
+  - name: Report a security issue
+    url: https://github.com/DumDuky/limusic-android/security/advisories/new
+    about: Private vulnerability reporting. Do not post cookies, tokens or keystore material publicly.

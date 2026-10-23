@@ -80,7 +80,7 @@
 #     half of v0.2.11 is what produced the gvfs errors, and defect 4 is the last of it.
 #
 # Usage:  scripts/fix-appdir-tls.sh [bundle-dir]     (default: target/release/bundle/appimage)
-# Runs from CI (.github/workflows/linux-release.yml) and by hand after a local
+# Runs from upstream's release automation in CI, and by hand after a local
 # `cargo tauri build --bundles appimage` when you want to test the repaired AppDir.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -98,7 +98,7 @@ APPIMAGE="$(readlink -f "$APPIMAGE")"
 # not open a single webview (defect 3). The gnutls stack on the last two lines is the softer case:
 # it still travels with us, in gnutls-fallback/, and 1e/2a decide at runtime whose copy loads. It is
 # here so bundle_deps_of never puts it back on the default path. Keep in step with HOST_BASELINE in
-# .github/workflows/linux-release.yml: that list fails the build when we *fail* to bundle something
+# upstream's release automation: that list fails the build when we *fail* to bundle something
 # not on it, this one stops us bundling something that is. Same question, opposite sides.
 HOST_BASELINE="libGL.so.1 libEGL.so.1 libGLX.so.0 libGLdispatch.so.0 libOpenGL.so.0
   libdrm.so.2 libgbm.so.1 libwayland-client.so.0 libX11.so.6 libX11-xcb.so.1 libxcb.so.1

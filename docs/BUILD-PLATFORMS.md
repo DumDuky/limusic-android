@@ -41,7 +41,7 @@ cargo tauri build --bundles deb   # → target/release/bundle/deb/limusic_*.deb
 - Media keys use **MPRIS** over D-Bus (needs a running session bus — normal on a desktop session).
 - **Neither the release AppImage nor the release .deb is built here.** Both inherit their build
   host's glibc floor, and Fedora's is the newest that exists, so one built on this machine starts on
-  almost nothing else. `.github/workflows/linux-release.yml` builds both on a pinned `ubuntu-24.04`
+  almost nothing else. Upstream's release automation builds both on a pinned `ubuntu-24.04`
   runner (glibc 2.39) and fails the build if anything bundled needs newer. A local
   `cargo tauri build` still emits them into `target/release/bundle/` for testing; never upload those
   to a release.
@@ -63,8 +63,8 @@ cargo tauri build --bundles deb   # → target/release/bundle/deb/limusic_*.deb
 
 ## Windows
 
-> **You normally don't need to do any of this.** Windows installers are built in CI —
-> `.github/workflows/windows-release.yml` runs these exact steps on a `windows-latest` runner when a
+> **You normally don't need to do any of this.** Windows installers are built by upstream's CI —
+> its release automation runs these exact steps on a `windows-latest` runner when a
 > release is published (and can be re-run by hand against any tag). This section is for debugging a
 > Windows-specific problem locally.
 
@@ -105,9 +105,9 @@ cargo tauri build --bundles deb   # → target/release/bundle/deb/limusic_*.deb
 
 ## macOS
 
-> **You normally don't need to do any of this.** The `.dmg` and the updater bundle are built in CI,
-> `.github/workflows/macos-release.yml`, on a pinned `macos-14` (Apple Silicon) runner, dispatched
-> by `scripts/release.sh`. This section is for debugging a macOS problem locally.
+> **You normally don't need to do any of this.** The `.dmg` and the updater bundle are built by
+> upstream's CI on a pinned `macos-14` (Apple Silicon) runner, dispatched by `scripts/release.sh`.
+> This section is for debugging a macOS problem locally.
 
 1. **Toolchain:** Rust, Xcode Command Line Tools (`xcode-select --install`), Node/pnpm.
 2. **libmpv:** `brew install mpv` (installs `libmpv.2.dylib` under `$(brew --prefix)/lib`).

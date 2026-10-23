@@ -1,20 +1,40 @@
-name: Idea or request
-description: Something you wish Limusic did.
-labels: [enhancement]
+name: Feature request
+description: Suggest a feature or an improvement for LiMusic for Android.
 body:
-  - type: textarea
-    id: idea
+  - type: markdown
     attributes:
-      label: What would you like Limusic to do?
-      description: >
-        Rough is fine. If it is easier to say what annoys you today than to
-        describe the fix, say that instead.
-      placeholder: I would like the queue to survive a restart, I lose it every time I close the app.
+      value: |
+        This is an unofficial Android port of [LiMusic](https://github.com/SimoHypers/limusic).
+        Features that belong in the shared desktop and Android core may need to land upstream first.
+
+        Do not include cookies, tokens, or account identifiers in a feature request.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What do you want and why?
+      description: Describe the problem you are trying to solve, not only the UI you want.
+      placeholder: When I play an album from the lock screen, I cannot get back to the album page.
     validations:
       required: true
 
-  - type: textarea
-    id: extra
+  - type: dropdown
+    id: desktop_has_it
     attributes:
-      label: Anything else?
-      description: Optional. Screenshots, sketches, or another app that already does this well.
+      label: Does the desktop app already have this?
+      options:
+        - "Yes"
+        - "No"
+        - Not sure
+        - Only partly
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: >
+        Optional. Any workaround you use now, or another app that does this well.
+    validations:
+      required: false

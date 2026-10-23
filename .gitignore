@@ -48,3 +48,6 @@ scripts/triage.py
 *.apk
 *.aab
 *.keystore
+
+# Swarm tooling state — never published
+/.swarm/
