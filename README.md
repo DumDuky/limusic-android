@@ -47,29 +47,41 @@
 
 ## Features
 
-### Playback
+### Inherited from LiMusic
 
-- **libmpv engine.** Gapless queues, seek, loudness normalization from YouTube's own metadata, plus playback speed and pitch.
-- **Volume that behaves like a phone.** Hardware volume by default, with an optional 100–500% software boost behind a warning.
+The same Rust core and the same Svelte UI as
+[upstream](https://github.com/SimoHypers/limusic), talking to YouTube's InnerTube API:
 
-### Background and system integration
+- **Ad-free playback** through libmpv: gapless queues, seek, loudness normalization from
+  YouTube's own metadata, plus speed and pitch.
+- **Browse everything:** home, search with suggestions, albums, artists, playlists, history,
+  library and stats.
+- **Your library:** playlists, liked songs, saved albums and artists, with likes and playlist
+  edits.
+- **Queue** with radio/automix continuation, restored across restarts.
+- **Synced lyrics**, word by word where the source has timings, with translations and tap-to-seek.
+- **Listen Together** rooms over `wss://`.
+- **Last.fm and ListenBrainz scrobbling.**
+- **Make it yours:** themes, accent colours, custom fonts, and artwork-adaptive colour.
 
-- **Background playback** with a media notification, lock-screen artwork, and headset and Bluetooth controls.
-- **Polite audio focus.** Notification sounds duck the music for three seconds instead of pausing it. Phone calls still pause playback.
+### Android-exclusive
 
-### Browsing and library
+What the port adds or rethinks for the phone:
 
-- **Browse and search:** home, search with suggestions, albums, artists, playlists, history, library and stats.
-- **Sign in** with Google in a dedicated WebView, or paste a cookie if Google refuses the embedded flow.
-- **One scrolling mobile Library.** Hide the sections and playlists you don't use, and sort by YouTube order or Name A–Z.
-
-### Lyrics and the player
-
-- **Synced lyrics**, word by word where the source has timings, with translations. Cinematic view, and tap-to-seek that doesn't flash the old line back.
-- **A YouTube-Music-style phone player:** Up next / Lyrics / Comments tabs, a sheet that stays mounted when minimised, animations, themes, and colour adapted from the playing artwork.
-
-### Layouts and packaging
-
+- **Background playback** with a media notification, lock-screen artwork, and headset and
+  Bluetooth controls. Back backgrounds the app instead of quitting it.
+- **Polite audio focus.** Notification sounds duck the music for three seconds instead of pausing
+  it. Phone calls still pause playback.
+- **Volume that behaves like a phone.** Hardware volume by default, with an optional 100–500%
+  software boost behind a warning.
+- **Offline downloads** for songs, playlists and albums, with an Offline page. Saved files resolve
+  before the network, so playback works with no connection.
+- **Phone sign-in:** a dedicated Google sign-in WebView, plus a pasted-cookie fallback for when
+  Google refuses the embedded flow.
+- **One scrolling mobile Library.** Hide the sections and playlists you don't use, and sort by
+  YouTube order or Name A–Z.
+- **A YouTube-Music-style phone player:** Up next / Lyrics / Comments tabs, a sheet that stays
+  mounted when minimised, a cinematic lyrics view, and animations throughout.
 - **Responsive** across phones, cover screens, unfolded foldables and tablets.
 - **Official LiMusic logo and app icon**, arm64-v8a, Android 8.0+.
 
