@@ -32,14 +32,29 @@
 
 <table>
   <tr>
-    <td align="center"><img src="docs/screenshots/home.png" alt="Home feed" width="240"><br><sub>Home feed</sub></td>
-    <td align="center"><img src="docs/screenshots/player.png" alt="Now playing" width="240"><br><sub>Now playing</sub></td>
-    <td align="center"><img src="docs/screenshots/offline.png" alt="Offline downloads" width="240"><br><sub>Offline downloads</sub></td>
+    <td align="center"><img src="docs/screenshots/01-Home-Page-Breeze-Theme.jpg" alt="Home" width="240"><br><sub>Home</sub></td>
+    <td align="center"><img src="docs/screenshots/03-Search-Page-For-You.jpg" alt="Search" width="240"><br><sub>Search</sub></td>
+    <td align="center"><img src="docs/screenshots/13-Search-Results-Top-Result-Songs.jpg" alt="Search results" width="240"><br><sub>Search results</sub></td>
   </tr>
   <tr>
-    <td align="center"><img src="docs/screenshots/library.png" alt="Library" width="240"><br><sub>Library</sub></td>
-    <td align="center"><img src="docs/screenshots/settings.png" alt="Settings" width="240"><br><sub>Settings</sub></td>
-    <td></td>
+    <td align="center"><img src="docs/screenshots/12-Library-Offline-Playlists-Songs.jpg" alt="Offline library" width="240"><br><sub>Offline library</sub></td>
+    <td align="center"><img src="docs/screenshots/04-Stats-Page-Listening-Stats.jpg" alt="Stats" width="240"><br><sub>Stats</sub></td>
+    <td align="center"><img src="docs/screenshots/05-Settings-Appearance-Theme-Breeze.jpg" alt="Appearance Breeze" width="240"><br><sub>Appearance - Breeze</sub></td>
+  </tr>
+</table>
+
+### Themes
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/10-Settings-Appearance-Theme-Default.jpg" alt="Default theme" width="240"><br><sub>Default</sub></td>
+    <td align="center"><img src="docs/screenshots/08-Settings-Appearance-Theme-Catppuccin.jpg" alt="Catppuccin theme" width="240"><br><sub>Catppuccin</sub></td>
+    <td align="center"><img src="docs/screenshots/11-Settings-Appearance-Theme-Tokyo-Night.jpg" alt="Tokyo Night theme" width="240"><br><sub>Tokyo Night</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/09-Settings-Appearance-Theme-Caffeine.jpg" alt="Caffeine theme" width="240"><br><sub>Caffeine</sub></td>
+    <td align="center"><img src="docs/screenshots/07-Settings-Appearance-Theme-Neon.jpg" alt="Neon theme" width="240"><br><sub>Neon</sub></td>
+    <td align="center"><img src="docs/screenshots/06-Settings-Appearance-Theme-AMOLED.jpg" alt="AMOLED theme" width="240"><br><sub>AMOLED</sub></td>
   </tr>
 </table>
 
