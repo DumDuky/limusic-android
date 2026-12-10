@@ -30,6 +30,10 @@ pub struct SongItem {
     /// The album's browseId (`MPRE…`), when the row links one — lets the UI navigate to the album.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album_id: Option<String>,
+    /// The release year ("2025"), from the queue byline's last segment or the album page header.
+    /// Absent on rows that don't carry one (search, playlists, local files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<String>,
     /// The row's play count as YouTube abbreviates it ("53M"), from an album page's plays column.
@@ -81,15 +85,35 @@ pub struct SongItem {
     /// "Autoplay" divider + player-bar badge. Pure queue metadata, never parsed.
     #[serde(default)]
     pub autoplay: bool,
+    /// Lined up by dynamic shuffle between the playlist's own tracks, off the playlist's radio.
+    /// Drives the queue panel's mark, and is what turning shuffle off takes back out. Pure queue
+    /// metadata, never parsed.
+    #[serde(default)]
+    pub suggested: bool,
     /// This row links a music video, not the audio track ([`is_video_row`]). Drives the
     /// "hide music videos" setting; computed once here, never re-derived downstream.
     #[serde(default)]
     pub is_video: bool,
+    /// A podcast episode, not a song: the player swaps shuffle for a speed control and adds the
+    /// 15-second skips (#500). Set by the episode rows and by `/player`'s `musicVideoType`.
+    #[serde(default)]
+    pub is_episode: bool,
     /// The same song's other version: the music video for an audio track, or the audio track for
     /// a video. What the player's Song/Video switch swaps to (#442). Known only where YouTube
-    /// pairs them: an album row we swapped to its audio id, and a signed-in radio's wrapper rows.
+    /// pairs them: an album row we swapped to its audio id, and the wrapper rows of a signed-in
+    /// `/next`, which YouTube sends to some accounts and not others (#520).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counterpart: Option<String>,
+    /// The `counterpart`'s own art, traded with `thumbnail` on a switch so the player shows the
+    /// cover of the version playing, not the video frame it started on (#520).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterpart_thumbnail: Option<String>,
+    /// The stretches this version shares with the `counterpart`, off the wrapper's `segmentMap`,
+    /// in order. A video's intro, outro and any break in the middle fall between them, so the
+    /// switch lands on the same moment of the other version (#520, #535). Empty when YouTube sent
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counterpart_segments: Vec<Segment>,
     /// One of the signed-in user's own uploads ([`is_upload_row`]). Only an authenticated client
     /// can stream these, so the orchestrator swaps in a login-only fallback chain. Issue #71.
     #[serde(default)]
@@ -104,6 +128,15 @@ pub struct SongItem {
     /// files, On Repeat), where there is nothing to send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library: Option<LibraryToggle>,
+}
+
+/// One stretch of a song that plays in both versions: `start_ms` into this one, `twin_start_ms`
+/// into its counterpart, running `duration_ms` in both. A `segmentMap` entry (#535).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Segment {
+    pub start_ms: i64,
+    pub twin_start_ms: i64,
+    pub duration_ms: i64,
 }
 
 /// A track's library membership as its menu states it, with the tokens for both directions.
@@ -146,6 +179,9 @@ pub(crate) const AUDIO_TRACK_TYPE: &str = "MUSIC_VIDEO_TYPE_ATV";
 /// video mode on a track that has no video at all. Issue #71.
 pub(crate) const UPLOADED_TRACK_TYPE: &str = "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK";
 
+/// A podcast episode. Still a "video" to [`is_video_type`]: a video podcast has a picture.
+pub(crate) const PODCAST_EPISODE_TYPE: &str = "MUSIC_VIDEO_TYPE_PODCAST_EPISODE";
+
 /// True for a `musicVideoType` that means "a music video", i.e. neither of the two audio kinds.
 pub(crate) fn is_video_type(t: &str) -> bool {
     t != AUDIO_TRACK_TYPE && t != UPLOADED_TRACK_TYPE
@@ -185,6 +221,11 @@ pub(crate) fn is_video_row(node: &Value) -> bool {
 /// True when a renderer row links one of the user's own uploads. Same lookup as [`is_video_row`].
 pub(crate) fn is_upload_row(node: &Value) -> bool {
     row_video_type(node) == Some(UPLOADED_TRACK_TYPE)
+}
+
+/// True when a renderer row links a podcast episode (#500), as a search result does. Same lookup.
+pub(crate) fn is_episode_row(node: &Value) -> bool {
+    row_video_type(node) == Some(PODCAST_EPISODE_TYPE)
 }
 
 /// The `musicVideoType` a row claims, from the overlay play button when it carries one.
@@ -277,6 +318,9 @@ pub struct AccountIdentity {
     pub thumbnail: Option<String>,
     pub channel_id: Option<String>,
     pub data_sync_id: String,
+    /// `pageIdToken.pageId`: only a brand channel has one. The watch-history ping needs it as a
+    /// header, because a GET carries no `onBehalfOfUser` (#736).
+    pub page_id: Option<String>,
     /// YouTube's current/default marker. The app's persisted choice may deliberately differ.
     pub is_selected: bool,
 }
@@ -299,7 +343,9 @@ pub fn parse_next(root: &Value) -> NextResult {
     panel_rows(root, &mut rows);
     for (node, counterpart) in rows {
         if let Some(mut item) = parse_panel_video(node) {
-            item.counterpart = counterpart;
+            if let Some(c) = counterpart {
+                set_twin(&mut item, c);
+            }
             items.push(item);
         }
     }
@@ -325,8 +371,9 @@ pub fn parse_next(root: &Value) -> NextResult {
 /// with its music-video twin (what YouTube's own Song/Video toggle switches between), so a plain
 /// [`find_all`] takes both and the queue gets every song twice. Issue #170.
 ///
-/// The twin's id rides along with its primary row instead, for our own Song/Video switch (#442).
-fn panel_rows<'a>(node: &'a Value, out: &mut Vec<(&'a Value, Option<String>)>) {
+/// The twin's `counterpart` arm rides along with its primary row instead, for our own Song/Video
+/// switch (#442).
+fn panel_rows<'a>(node: &'a Value, out: &mut Vec<(&'a Value, Option<&'a Value>)>) {
     match node {
         Value::Object(map) => {
             let start = out.len();
@@ -339,7 +386,7 @@ fn panel_rows<'a>(node: &'a Value, out: &mut Vec<(&'a Value, Option<String>)>) {
                 }
                 panel_rows(v, out);
             }
-            if let Some(twin) = map.get("counterpart").and_then(|c| find_first_str(c, "videoId")) {
+            if let Some(twin) = map.get("counterpart") {
                 // A wrapper holds exactly one primary row; anything else is a shape we don't know.
                 if let [(_, slot)] = &mut out[start..] {
                     *slot = Some(twin);
@@ -349,6 +396,35 @@ fn panel_rows<'a>(node: &'a Value, out: &mut Vec<(&'a Value, Option<String>)>) {
         Value::Array(arr) => arr.iter().for_each(|e| panel_rows(e, out)),
         _ => {}
     }
+}
+
+/// Copy a wrapper's `counterpart` arm onto its primary row: the other version's id and art, and
+/// from `segmentMap` the stretches the two share (#520, #535).
+fn set_twin(item: &mut SongItem, counterpart: &Value) {
+    let Some(row) = find_all(counterpart, "playlistPanelVideoRenderer").into_iter().next() else {
+        return;
+    };
+    let Some(id) = row.get("videoId").and_then(Value::as_str) else { return };
+    item.counterpart = Some(id.to_owned());
+    item.counterpart_thumbnail = last_thumbnail(row);
+    let segments = find_all(counterpart, "segmentMap").into_iter().filter_map(|m| m.get("segment"));
+    item.counterpart_segments = segments
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|seg| {
+            // YouTube sends these as strings; a number is taken too, should that ever change.
+            let ms = |key| {
+                let v = seg.get(key)?;
+                v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_i64())
+            };
+            Some(Segment {
+                start_ms: ms("primaryVideoStartTimeMilliseconds")?,
+                twin_start_ms: ms("counterpartVideoStartTimeMilliseconds")?,
+                duration_ms: ms("durationMilliseconds")?,
+            })
+        })
+        .collect();
+    item.counterpart_segments.sort_by_key(|s| s.start_ms);
 }
 
 /// The lyrics tab's browseId from a `next` response: the browseEndpoint whose pageType is
@@ -464,7 +540,7 @@ fn parse_account_identity(
     });
     let is_selected = item.get("isSelected").and_then(Value::as_bool).unwrap_or(false);
     let selected_response_id = is_selected.then_some(response_id).flatten().map(str::to_owned);
-    let data_sync_id = token_data_sync_id.or(page_id).or(selected_response_id)?;
+    let data_sync_id = token_data_sync_id.or_else(|| page_id.clone()).or(selected_response_id)?;
 
     Some(AccountIdentity {
         name,
@@ -473,6 +549,7 @@ fn parse_account_identity(
         thumbnail: last_thumbnail(item),
         channel_id: channel_browse_id(item),
         data_sync_id,
+        page_id,
         is_selected,
     })
 }
@@ -574,6 +651,7 @@ pub(crate) fn parse_list_item(node: &Value) -> Option<SongItem> {
         artist_runs: subtitle_runs.map(|r| artist_runs(r)).unwrap_or_default(),
         album,
         album_id: album_id(node),
+        year: None,
         duration,
         play_count: play_count(node),
         thumbnail: last_thumbnail(node),
@@ -587,9 +665,13 @@ pub(crate) fn parse_list_item(node: &Value) -> Option<SongItem> {
         queued_end: false,
         queued_from: None,
         autoplay: false,
+        suggested: false,
         is_video,
         counterpart: None,
+        counterpart_thumbnail: None,
+        counterpart_segments: Vec::new(),
         is_upload: is_upload_row(node),
+        is_episode: is_episode_row(node),
         explicit: is_explicit(node),
         library: library_toggle(node),
     })
@@ -625,6 +707,7 @@ pub(crate) fn parse_episode_item(node: &Value) -> Option<SongItem> {
         // An episode's type is MUSIC_VIDEO_TYPE_PODCAST_EPISODE, which "hide music videos" would
         // otherwise drop. Video mode still reads the player response, so video podcasts keep it.
         is_video: false,
+        is_episode: true,
         library: library_toggle(node),
         ..Default::default()
     })
@@ -747,6 +830,19 @@ pub(crate) fn album_from_runs(runs: &[Value]) -> Option<String> {
         let text = r.get("text")?.as_str()?.trim();
         (id.starts_with("MPRE") && !text.is_empty()).then(|| text.to_owned())
     })
+}
+
+/// The release year off a byline ("Artist • Album • 2025"): its last segment, when that is a bare
+/// unlinked four-digit number. Unlinked, so an album named "1989" never reads as one.
+fn year_from_runs(runs: &[Value]) -> Option<String> {
+    let last = runs.last()?;
+    let text = last.get("text")?.as_str()?.trim();
+    (runs.len() > 1 && last.get("navigationEndpoint").is_none() && is_year(text))
+        .then(|| text.to_owned())
+}
+
+pub(crate) fn is_year(s: &str) -> bool {
+    s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The track's rating from its menu's `likeStatus` (`LIKE` / `INDIFFERENT` / `DISLIKE`).
@@ -882,6 +978,7 @@ fn parse_panel_video(node: &Value) -> Option<SongItem> {
         artist_runs: byline_runs.map(|r| artist_runs(r)).unwrap_or_default(),
         album: byline_runs.and_then(|r| album_from_runs(r)),
         album_id: album_id(node),
+        year: byline_runs.and_then(|r| year_from_runs(r)),
         duration,
         play_count: None,
         thumbnail: last_thumbnail(node),
@@ -895,9 +992,13 @@ fn parse_panel_video(node: &Value) -> Option<SongItem> {
         queued_end: false,
         queued_from: None,
         autoplay: false,
+        suggested: false,
         is_video: is_video_row(node),
         counterpart: None,
+        counterpart_thumbnail: None,
+        counterpart_segments: Vec::new(),
         is_upload: is_upload_row(node),
+        is_episode: is_episode_row(node),
         // Queue-panel rows carry no badges today; asking anyway costs a map lookup and picks the
         // flag up for free if YouTube ever adds one.
         explicit: is_explicit(node),
@@ -1219,6 +1320,11 @@ mod tests {
         let up = "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK";
         assert!(!is_video_row(&json!({ "navigationEndpoint": cfg(up) })));
         assert!(!is_video_row(&json!({ "overlay": overlay(up) })));
+
+        // A podcast episode in a search result (#500), read off the same tag.
+        let ep = "MUSIC_VIDEO_TYPE_PODCAST_EPISODE";
+        assert!(is_episode_row(&json!({ "overlay": overlay(ep) })));
+        assert!(!is_episode_row(&json!({ "overlay": overlay("MUSIC_VIDEO_TYPE_OMV") })));
     }
 
     // The upload flag picks the orchestrator's login-only client chain (issue #71), so it has to
@@ -1374,6 +1480,65 @@ mod tests {
         // The twin is kept on its primary for the Song/Video switch (#442), and only there.
         assert_eq!(out.items[0].counterpart.as_deref(), Some("video1"));
         assert_eq!(out.items[1].counterpart, None);
+    }
+
+    // The reporter's capture of the web client's first `/next` for a music video played on its
+    // own, on an account YouTube pairs versions for (#520): the seed is wrapped, and the song
+    // starts 5477 ms into the video.
+    #[test]
+    fn a_wrapped_seed_carries_its_twin_art_and_offset() {
+        let root: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/next_wrapped_video_seed.json"))
+                .unwrap();
+        let out = parse_next(&root);
+        let [seed] = &out.items[..] else { panic!("one row, got {}", out.items.len()) };
+        assert_eq!(seed.video_id, "uuZE_IRwLNI");
+        assert!(seed.is_video);
+        assert_eq!(seed.counterpart.as_deref(), Some("59nAgJZ5IoE"));
+        let art = seed.counterpart_thumbnail.as_deref().unwrap_or_default();
+        assert!(art.starts_with("https://yt3.googleusercontent.com/"), "{art}");
+        let one = Segment { start_ms: 5477, twin_start_ms: 0, duration_ms: 484451 };
+        assert_eq!(seed.counterpart_segments, [one]);
+    }
+
+    // The reporter's "Locked Away" pair (#535): the song is the primary, and the video breaks
+    // for 14.5 s in the middle, so the two share two stretches with a gap between.
+    #[test]
+    fn every_segment_of_a_twin_is_kept() {
+        let root: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/next_wrapper_two_segments.json"
+        ))
+        .unwrap();
+        let out = parse_next(&root);
+        let [song] = &out.items[..] else { panic!("one row, got {}", out.items.len()) };
+        assert_eq!((song.video_id.as_str(), song.is_video), ("wTR_tymnbac", false));
+        assert_eq!(song.counterpart.as_deref(), Some("6GUm5g8SG4o"));
+        assert_eq!(
+            song.counterpart_segments,
+            [
+                Segment { start_ms: 0, twin_start_ms: 22698, duration_ms: 86438 },
+                Segment { start_ms: 86439, twin_start_ms: 123644, duration_ms: 141061 },
+            ]
+        );
+    }
+
+    // The reporter's `/next {videoId, playlistId}` for a two-entry playlist of music videos (#542).
+    // Each entry comes back as its song with the video the playlist holds as the twin: for Zoo a
+    // different one than the song's own (`Kw3935PH01E`), for The Fox one the song has no pairing
+    // with at all outside the playlist.
+    #[test]
+    fn a_playlist_pairs_each_song_with_the_video_it_holds() {
+        let root: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/next_playlist_context.json"))
+                .unwrap();
+        let out = parse_next(&root);
+        let pairs: Vec<_> =
+            out.items.iter().map(|i| (i.video_id.as_str(), i.counterpart.as_deref())).collect();
+        assert_eq!(
+            pairs,
+            [("WTRm-Yr5Foo", Some("Xry6B0I3pT8")), ("W20gcM6_UtQ", Some("jofNR_WkoCE"))]
+        );
+        assert!(out.items.iter().all(|i| !i.is_video && i.counterpart_segments.is_empty()));
     }
 
     // A real radio page has no automix marker — nothing to escalate to, and nothing to mistake a
@@ -1812,6 +1977,16 @@ mod tests {
         let items = parse_next(&root).items;
         assert_eq!(items[0].album.as_deref(), Some("Sjelen"));
         assert_eq!(items[1].album, None);
+        // #664: the byline's last segment is the year; a video's view count is not one.
+        assert_eq!(items[0].year.as_deref(), Some("2026"));
+        assert_eq!(items[1].year, None);
+        // A lone linked "1989" is the album, not a year.
+        let named = row(
+            "named",
+            json!([{ "text": "1989", "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_1989" } } }]),
+        );
+        let root = json!({ "contents": { "playlistPanelRenderer": { "contents": [named] } } });
+        assert_eq!(parse_next(&root).items[0].year, None);
     }
 
     #[test]
@@ -1865,7 +2040,9 @@ mod tests {
         let persisted = identities.iter().find(|i| i.data_sync_id == "brand-page-id").unwrap();
         assert_eq!(persisted.name, "Brand channel");
         assert_eq!(persisted.channel_id.as_deref(), Some("UCSANITIZEDBRAND"));
+        assert_eq!(persisted.page_id.as_deref(), Some("brand-page-id"));
         assert!(!persisted.is_selected);
+        assert_eq!(identities[0].page_id, None, "the account's own channel has no page id");
     }
 
     #[test]

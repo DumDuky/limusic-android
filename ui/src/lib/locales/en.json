@@ -1,4 +1,13 @@
 {
+	"podcasts": {
+		"title": "Podcasts",
+		"hint": "Find a show, tap an episode, and it keeps playing with the screen off.",
+		"placeholder": "Search podcasts",
+		"search": "Search",
+		"loading": "Searching…",
+		"failed": "Could not search just now. Check your connection and try again.",
+		"empty": "No podcasts found. Try different words."
+	},
 	"selection": {
 		"actions": "Selected track actions",
 		"count": "{count} selected",
@@ -121,6 +130,7 @@
 		"home": "Home",
 		"search": "Search",
 		"library": "Library",
+		"podcasts": "Podcasts",
 		"settings": "Settings",
 		"listen_together": "Listen Together",
 		"new_playlist": "New Playlist",
@@ -195,6 +205,9 @@
 		"back_to": "Back to {title}",
 		"repeat_state": "Repeat: {state}",
 		"seek": "Seek",
+		"skip_back": "Back {seconds} seconds",
+		"skip_forward": "Forward {seconds} seconds",
+		"speed": "Playback speed",
 		"open_player": "Open player",
 		"minimize_player": "Minimise player",
 		"remove_from_liked": "Remove from liked songs",
@@ -862,7 +875,9 @@
 			"title": "Tempo & Pitch Controls",
 			"desc": "Applies to everything you play, until you change it back or restart the app.",
 			"tempo": "Tempo (Speed)",
-			"pitch": "Pitch (Key)"
+			"pitch": "Pitch (Key)",
+			"normal": "Normal",
+			"tempo_room_locked": "Speed is locked while listening together"
 		},
 		"link": {
 			"title": "Open link",

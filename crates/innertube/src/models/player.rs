@@ -78,6 +78,33 @@ pub struct PlayerResponse {
     pub playback_tracking: Option<PlaybackTracking>,
 }
 
+/// What a live broadcast resolves to: the client said it is on air, and handed over the HLS
+/// playlist. One without the other is nothing to play: `adaptiveFormats` of a broadcast are
+/// segment bases, not files, and a client that knows that but holds no playlist back (iOS does)
+/// has to be passed over for one that does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Live<'a> {
+    /// A recording, or a client that never says (`isLive` absent): pick a format as usual.
+    No,
+    /// On air, playlist in hand.
+    Hls(&'a str),
+    /// On air, but this client gave no playlist.
+    NoManifest,
+}
+
+impl PlayerResponse {
+    pub fn live(&self) -> Live<'_> {
+        let on_air = self.video_details.as_ref().is_some_and(|v| v.is_live == Some(true));
+        if !on_air {
+            return Live::No;
+        }
+        match self.streaming_data.as_ref().and_then(|s| s.hls_manifest_url.as_deref()) {
+            Some(url) => Live::Hls(url),
+            None => Live::NoManifest,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayabilityStatus {
@@ -127,6 +154,11 @@ pub struct StreamingData {
     pub adaptive_formats: Vec<Format>,
     #[serde(default, deserialize_with = "deserialize_opt_i64_lenient")]
     pub expires_in_seconds: Option<i64>,
+    /// A live broadcast's HLS variant playlist. Its `adaptiveFormats` are segment bases
+    /// (`source=yt_live_broadcast`, no `contentLength`) that nothing here can play as one file,
+    /// so this is the only stream a live video has (#424).
+    #[serde(default)]
+    pub hls_manifest_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -228,6 +260,62 @@ pub enum AudioQuality {
     Auto,
 }
 
+/// The rendition of a live HLS master playlist to hand mpv (#424), so it opens one and none of
+/// the others. A web client's variants are muxed picture and sound (itags 91-96): 144p and 240p
+/// carry HE-AAC (`mp4a.40.5`), 360p and up AAC-LC (`mp4a.40.2`), and the picture is never
+/// decoded. So the smallest variant with AAC-LC is the sound at the fewest bytes, and `Low` takes
+/// the smallest of all. `None` for a master with separate audio renditions (`#EXT-X-MEDIA`), where
+/// a variant alone would be the picture without the sound: mpv gets the master and picks.
+pub fn pick_hls_variant(master: &str, quality: AudioQuality) -> Option<&str> {
+    if master.contains("#EXT-X-MEDIA:") {
+        return None;
+    }
+    let mut variants = Vec::new();
+    let mut lines = master.lines();
+    while let Some(line) = lines.next() {
+        let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") else { continue };
+        let Some(url) = lines.next().map(str::trim).filter(|u| u.starts_with("https://")) else {
+            continue;
+        };
+        let bandwidth = attrs
+            .split(',')
+            .find_map(|a| a.strip_prefix("BANDWIDTH="))
+            .and_then(|b| b.parse::<u64>().ok())
+            .unwrap_or(u64::MAX);
+        variants.push((bandwidth, attrs.contains("mp4a.40.2"), url));
+    }
+    let lc = variants.iter().filter(|v| v.1 && quality != AudioQuality::Low).min_by_key(|v| v.0);
+    lc.or_else(|| variants.iter().min_by_key(|v| v.0)).map(|v| v.2)
+}
+
+/// The audio-only rendition of a recording's HLS master playlist, as `(itag, media playlist URL)`
+/// (#802). VISIONOS lists two: 234, the AAC-LC of itag 140, and 233, HE-AAC at about a third of
+/// the bytes, which `Low` takes. Any audio rendition beats none, so an unknown group is the last
+/// pick rather than a miss. Within a group the `DEFAULT=YES` one goes first, in case a master ever
+/// lists a dub beside the original the way `adaptiveFormats` does.
+pub fn hls_audio_rendition(master: &str, quality: AudioQuality) -> Option<(i32, &str)> {
+    fn attr<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+        let at = line.find(&format!("{key}=\""))? + key.len() + 2;
+        line[at..].split('"').next()
+    }
+    let mut renditions: Vec<(i32, &str, bool)> = master
+        .lines()
+        .filter(|l| l.starts_with("#EXT-X-MEDIA:") && l.contains("TYPE=AUDIO"))
+        .filter_map(|l| {
+            let itag = attr(l, "GROUP-ID").and_then(|g| g.parse().ok()).unwrap_or(0);
+            Some((itag, attr(l, "URI")?, l.contains("DEFAULT=YES")))
+        })
+        .collect();
+    // Stable, so the master's own order decides between equals.
+    renditions.sort_by_key(|r| !r.2);
+    let first = if quality == AudioQuality::Low { [233, 234] } else { [234, 233] };
+    first
+        .iter()
+        .find_map(|want| renditions.iter().find(|r| r.0 == *want))
+        .or(renditions.first())
+        .map(|r| (r.0, r.1))
+}
+
 /// Pick the best audio format for the requested quality. Port of `YTPlayerUtils.findFormat`,
 /// context/03. Returns a reference into `adaptive_formats`, or into `formats` when there is no
 /// adaptive audio: a podcast added to the library by RSS feed is not hosted by YouTube, and WEB_REMIX
@@ -297,6 +385,9 @@ pub struct VideoDetails {
     pub author: Option<String>,
     #[serde(default)]
     pub length_seconds: Option<String>,
+    /// A broadcast still on air. Its `lengthSeconds` is `"0"`, which is not a duration.
+    #[serde(default)]
+    pub is_live: Option<bool>,
     #[serde(default)]
     pub music_video_type: Option<String>,
     #[serde(default)]
@@ -311,6 +402,11 @@ impl VideoDetails {
     /// where the queue row's flag is only as good as the parse that built it.
     pub fn is_music_video(&self) -> Option<bool> {
         Some(super::metadata::is_video_type(self.music_video_type.as_deref()?))
+    }
+
+    /// Whether this videoId is a podcast episode. `None` when the response didn't say, as above.
+    pub fn is_podcast_episode(&self) -> Option<bool> {
+        Some(self.music_video_type.as_deref()? == super::metadata::PODCAST_EPISODE_TYPE)
     }
 }
 
@@ -437,6 +533,79 @@ mod tests {
         assert!(find_format(&sd, AudioQuality::High).unwrap().is_audio());
     }
 
+    /// A real ANDROID `/player` reply for a broadcast on air (Lofi Girl's 0muHFBSiybw,
+    /// 2026-10-23; trimmed to the fields read here, signed URLs scrubbed). Its audio formats are
+    /// segment bases with no `contentLength`, and `lengthSeconds` is "0": only the HLS playlist is
+    /// a stream, and only `isLive` says so. The same reply without the playlist (iOS answers that
+    /// way) is a client to pass over, not a recording to pick a format from (#424).
+    #[test]
+    fn live_reply_resolves_to_its_hls_playlist() {
+        let body = include_str!("../../tests/fixtures/player_android_live.json");
+        let r: PlayerResponse = serde_json::from_str(body).unwrap();
+        assert!(r.playability_status.is_ok());
+        let Live::Hls(url) = r.live() else { panic!("{:?}", r.live()) };
+        assert!(url.starts_with("https://manifest.googlevideo.com/api/manifest/hls_variant/"));
+        assert_eq!(r.video_details.as_ref().unwrap().length_seconds.as_deref(), Some("0"));
+        // A format is still there to be found, and that is the trap: it is not a file.
+        assert!(find_format(r.streaming_data.as_ref().unwrap(), AudioQuality::High).is_some());
+
+        let no_manifest: PlayerResponse =
+            serde_json::from_str(&body.replace("\"hlsManifestUrl\"", "\"x\"")).unwrap();
+        assert_eq!(no_manifest.live(), Live::NoManifest);
+
+        let recording: PlayerResponse =
+            serde_json::from_str(&body.replace("\"isLive\": true", "\"isLive\": false")).unwrap();
+        assert_eq!(recording.live(), Live::No);
+    }
+
+    /// WEB_REMIX's master playlist for a broadcast on air (Lofi Girl's 4t4AQ15yj1M, 2026-11-06,
+    /// URLs scrubbed): six muxed variants, the two smallest with HE-AAC.
+    #[test]
+    fn live_master_picks_the_smallest_aac_lc_variant() {
+        let master = include_str!("../../tests/fixtures/hls_master_web_remix_live.m3u8");
+        let itag = |q| {
+            pick_hls_variant(master, q).map(|u| u.split("/itag/").nth(1).unwrap()[..2].to_owned())
+        };
+        assert_eq!(itag(AudioQuality::Auto).as_deref(), Some("93"));
+        assert_eq!(itag(AudioQuality::High).as_deref(), Some("93"));
+        assert_eq!(itag(AudioQuality::Low).as_deref(), Some("91"));
+        // Separate audio renditions: a variant URL alone would be silent, so mpv gets the master.
+        let split =
+            format!("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"https://x/a.m3u8\"\n{master}");
+        assert_eq!(pick_hls_variant(&split, AudioQuality::Auto), None);
+        assert_eq!(pick_hls_variant("#EXTM3U\n", AudioQuality::Auto), None);
+    }
+
+    /// A VISIONOS recording's master (captured 2026-11-30, URLs scrubbed, variants trimmed): two
+    /// audio renditions, then muxed variants that point at them.
+    #[test]
+    fn recording_master_picks_the_audio_rendition() {
+        let master = include_str!("../../tests/fixtures/hls_master_visionos_vod.m3u8");
+        let pick = |q| {
+            hls_audio_rendition(master, q)
+                .map(|(itag, url)| (itag, url.contains("/itag/") && url.ends_with(".m3u8")))
+        };
+        assert_eq!(pick(AudioQuality::Auto), Some((234, true)));
+        assert_eq!(pick(AudioQuality::High), Some((234, true)));
+        assert_eq!(pick(AudioQuality::Low), Some((233, true)));
+        let (_, url) = hls_audio_rendition(master, AudioQuality::Auto).unwrap();
+        assert!(url.contains("/itag/234/"), "{url}");
+        // A group this doesn't know is still audio, so it is played rather than nothing.
+        let odd = "#EXT-X-MEDIA:URI=\"https://x/a.m3u8\",TYPE=AUDIO,GROUP-ID=\"aac\"\n";
+        assert_eq!(hls_audio_rendition(odd, AudioQuality::Auto), Some((0, "https://x/a.m3u8")));
+        // Subtitles and a live master's muxed variants have no audio rendition.
+        let dub = "#EXT-X-MEDIA:URI=\"https://x/dub.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\"\n\
+                   #EXT-X-MEDIA:URI=\"https://x/orig.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",DEFAULT=YES\n";
+        assert_eq!(
+            hls_audio_rendition(dub, AudioQuality::Auto),
+            Some((234, "https://x/orig.m3u8"))
+        );
+        let subs = "#EXT-X-MEDIA:URI=\"https://x/s.m3u8\",TYPE=SUBTITLES,GROUP-ID=\"234\"\n";
+        assert_eq!(hls_audio_rendition(subs, AudioQuality::Auto), None);
+        let live = include_str!("../../tests/fixtures/hls_master_web_remix_live.m3u8");
+        assert_eq!(hls_audio_rendition(live, AudioQuality::Auto), None);
+    }
+
     /// Audio-only response (the ordinary case for a song): no video, so the view keeps the artwork.
     #[test]
     fn find_video_format_none_without_vp9() {
@@ -478,6 +647,10 @@ mod tests {
         // A personal upload is audio, not a music video (issue #71).
         let upload = details("MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK");
         assert_eq!(upload.is_music_video(), Some(false));
+        // A podcast episode (#500): its own kind, and unknown when the client didn't say.
+        assert_eq!(details("MUSIC_VIDEO_TYPE_PODCAST_EPISODE").is_podcast_episode(), Some(true));
+        assert_eq!(omv.is_podcast_episode(), Some(false));
+        assert_eq!(bare.is_podcast_episode(), None);
     }
 }
 
@@ -486,6 +659,9 @@ mod tests {
 pub struct PlaybackTracking {
     #[serde(default)]
     pub videostats_playback_url: Option<BaseUrl>,
+    /// Where the play's watch time is reported after the playback ping (#764).
+    #[serde(default)]
+    pub videostats_watchtime_url: Option<BaseUrl>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

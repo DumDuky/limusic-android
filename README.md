@@ -85,6 +85,9 @@ What the port adds or rethinks for the phone:
 
 - **Background playback** with a media notification, lock-screen artwork, and headset and
   Bluetooth controls. Back backgrounds the app instead of quitting it.
+- **Podcasts that keep playing with the screen off.** A Podcasts tab in the bottom bar: search shows and
+  open an episode list, with ±15-second skip buttons and a one-tap speed button (¾× to 2×) on the
+  player. Lock the phone and the episode keeps going, just like YouTube Music podcasts.
 - **Polite audio focus.** Notification sounds duck the music for three seconds instead of pausing
   it. Phone calls still pause playback.
 - **Volume that behaves like a phone.** Hardware volume by default, with an optional 100–500%

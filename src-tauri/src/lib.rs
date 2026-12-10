@@ -678,7 +678,7 @@ pub fn run() {
             }
 
             let visitor_for_prewarm = visitor_data.clone();
-            let session = Session { locale: Locale::default(), visitor_data, data_sync_id, cookie };
+            let session = Session { locale: Locale::default(), visitor_data, data_sync_id, cookie, page_id: None };
             let it = match InnerTube::new(session, proxy.as_deref()) {
                 Ok(it) => it,
                 Err(e) => fatal("Limusic could not start its network client", &e.to_string()),

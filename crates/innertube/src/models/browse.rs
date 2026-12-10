@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::metadata::{
     album_id, artist_runs, artists_from_runs, duration_from_runs, find_all, find_all_shallow,
     find_first_str, first_artist_id, flex_column_text, flex_runs, is_explicit, is_upload_endpoint,
-    is_upload_row, is_video_endpoint, is_video_row, is_video_type, last_thumbnail,
+    is_upload_row, is_video_endpoint, is_video_row, is_video_type, is_year, last_thumbnail,
     list_item_video_id, parse_episode_item, parse_list_item, play_count, runs_text, runs_text_opt,
     ArtistRun, SongItem,
 };
@@ -222,6 +222,13 @@ pub struct PlaylistPage {
     /// what you added (which is per row, see `SongItem::set_video_id`). YouTube says so by turning
     /// the header's facepile into the "Collaborate" panel's button.
     pub collaborative: bool,
+    /// The signed-in user may add to this collaborative playlist: they were invited, not merely
+    /// saved it. YouTube says so with a "You have permission to add songs and videos" banner
+    /// (`alertWithActionsRenderer`, icon `PEOPLE`) heading the track list, which a non-member's
+    /// page lacks although its facepile still opens the Collaborate panel (#546); failing that, the
+    /// up/down votes members get on each track. Can be true on one the user owns as well (its rows
+    /// carry the votes too); `owned` is what says it is theirs.
+    pub contributor: bool,
     /// Absent on lists YouTube will not reorder at all: albums and its own radio mixes.
     pub sort_menu: Option<SortMenu>,
     /// Token for the "Suggestions" shelf YouTube Music puts under a playlist you own (#395), read
@@ -324,6 +331,10 @@ pub struct AlbumPage {
     /// from the artist, related albums. Same response as the tracks, so they cost no extra fetch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<ArtistCarousel>,
+    /// Set when the album asked for is gone from YouTube and this page is the release that replaced
+    /// it (#797): its browseId, which the UI moves its address to. Never set by the parser.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
 }
 
 /// Parse a `FEmusic_home` response into filter chips + titled carousel sections. context/08.
@@ -482,11 +493,23 @@ pub fn parse_playlist(root: &Value) -> PlaylistPage {
     // Present only for playlists the signed-in user owns — the sole reliable ownership signal.
     let owned = !find_all(root, "musicEditablePlaylistDetailHeaderRenderer").is_empty();
     // The facepile is on every playlist header (the owner's avatar); only a collaborative one taps
-    // through to the Collaborate panel, and it also carries an avatar per contributor. Note a
-    // collaborative playlist you own has no editable header at all, so `owned` reads false on it.
+    // through to the Collaborate panel, and it also carries an avatar per contributor. A
+    // collaborative playlist you own keeps its editable header (checked 2026-12-02), so `owned`
+    // holds on it; one you were invited to has none.
     let collaborative = find_all(root, "facepile")
         .iter()
         .any(|f| find_all(f, "tag").iter().any(|t| t.as_str() == Some("PAplaylist_collaborate")));
+    // The banner heads the track list's column; matched by its icon, since its text is localized.
+    // Members also get up/down votes on every track, which a non-member's rows lack: the fallback
+    // if the banner changes (an empty playlist has no rows to say it).
+    let banner = root
+        .pointer(
+            "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer\
+             /header/alertWithActionsRenderer/icon/iconType",
+        )
+        .and_then(|i| i.as_str())
+        == Some("PEOPLE");
+    let contributor = collaborative && (banner || !find_all(root, "votingViewModel").is_empty());
     PlaylistPage {
         title,
         subtitle,
@@ -498,6 +521,7 @@ pub fn parse_playlist(root: &Value) -> PlaylistPage {
         continuation: shelf_continuation(root),
         owned,
         collaborative,
+        contributor,
         sort_menu: sort_menu(root),
         suggestions: owned.then(|| suggestions_token(root)).flatten(),
     }
@@ -819,6 +843,13 @@ pub fn parse_album(root: &Value) -> AlbumPage {
     let title = header.and_then(|h| runs_text(h.get("title")));
     let subtitle = header.and_then(|h| runs_text(h.get("subtitle")));
     let second_subtitle = header.and_then(|h| runs_text(h.get("secondSubtitle")));
+    // "Album • 2026": the header's last segment, stamped on every row so the player can show it.
+    let year = subtitle
+        .as_deref()
+        .and_then(|s| s.rsplit('•').next())
+        .map(str::trim)
+        .filter(|y| is_year(y))
+        .map(str::to_owned);
 
     // The artist link + avatar live in the header's "strapline".
     let strapline = header.and_then(|h| h.get("straplineTextOne"));
@@ -856,6 +887,7 @@ pub fn parse_album(root: &Value) -> AlbumPage {
             // Every row here belongs to this album, so the page title is the album.
             // It fixes #451, where a play count written word-first was read as the album.
             it.album = title.clone().or(it.album.take());
+            it.year = year.clone().or(it.year.take());
             it
         })
         .collect();
@@ -884,6 +916,7 @@ pub fn parse_album(root: &Value) -> AlbumPage {
             .collect(),
         in_library: library_toggle(header)
             .is_some_and(|t| t.get("isToggled").and_then(Value::as_bool).unwrap_or(false)),
+        moved_to: None,
     }
 }
 
@@ -1289,6 +1322,76 @@ pub(crate) fn continuation_token(root: &Value) -> Option<String> {
         .into_iter()
         .find_map(|c| c.get("continuation").and_then(Value::as_str))
         .map(str::to_owned)
+}
+
+/// A broadcast on air, from YouTube's own search with its Live filter (the WEB client's
+/// `videoRenderer`; YouTube Music's search marks nothing as live). Home's Live section is built
+/// from these (#424).
+#[derive(Debug, Clone)]
+pub struct LiveVideo {
+    /// A song card: playing it resolves the broadcast like any other video. `subtitle` is the
+    /// channel alone, because a played card's subtitle becomes the track's artist line.
+    pub item: BrowseItem,
+    /// "1,822 watching", as a number for ranking. 0 when the count won't parse (a locale with
+    /// other digits), which only costs the row its place in the order.
+    pub watching: u64,
+    /// The channel carries YouTube's official-artist badge, the one signal that separates a
+    /// label or artist stream from the re-upload channels that fill the rest of the results.
+    pub official: bool,
+}
+
+/// The on-air rows of a Live-filtered WEB search. A row without the LIVE_NOW badge (an upcoming
+/// premiere, a recording slipped in) is left out.
+pub fn parse_live_search(root: &Value) -> Vec<LiveVideo> {
+    let badge = |v: &Value, key: &str, style: &str| {
+        v.get(key).and_then(Value::as_array).is_some_and(|b| {
+            b.iter().any(|b| {
+                b.pointer("/metadataBadgeRenderer/style").and_then(Value::as_str) == Some(style)
+            })
+        })
+    };
+    find_all(root, "videoRenderer")
+        .into_iter()
+        .filter(|v| badge(v, "badges", "BADGE_STYLE_TYPE_LIVE_NOW"))
+        .filter_map(|v| {
+            let id = v.get("videoId")?.as_str()?.to_owned();
+            let title = runs_text(v.get("title"))?;
+            let owner = v.pointer("/ownerText/runs/0");
+            let channel = owner.and_then(|o| o.get("text")).and_then(Value::as_str);
+            let channel_id = owner
+                .and_then(|o| o.pointer("/navigationEndpoint/browseEndpoint/browseId"))
+                .and_then(Value::as_str);
+            let count = v.get("viewCountText").and_then(|t| {
+                t.get("simpleText")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| runs_text(Some(t)))
+            });
+            let watching = count
+                .map(|c| c.chars().filter(char::is_ascii_digit).collect::<String>())
+                .and_then(|d| d.parse().ok())
+                .unwrap_or(0);
+            let official = badge(v, "ownerBadges", "BADGE_STYLE_TYPE_VERIFIED_ARTIST");
+            let item = BrowseItem {
+                kind: "song",
+                id,
+                title,
+                subtitle: channel.map(str::to_owned),
+                thumbnail: v.get("thumbnail").and_then(last_thumbnail),
+                duration: None,
+                album_id: None,
+                artist_runs: channel
+                    .map(|c| ArtistRun { text: c.to_owned(), id: channel_id.map(str::to_owned) })
+                    .into_iter()
+                    .collect(),
+                play_count: None,
+                is_video: false,
+                is_upload: false,
+                explicit: false,
+            };
+            Some(LiveVideo { item, watching, official })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1753,6 +1856,49 @@ mod tests {
         assert!(parse_playlist(&page(collab)).collaborative);
     }
 
+    /// A collaborative playlist someone only saved keeps the Collaborate facepile, so only the
+    /// member's "You have permission to add" banner says songs can go in (#546).
+    #[test]
+    fn only_a_member_of_a_collaborative_playlist_is_a_contributor() {
+        let facepile = json!({ "avatarStackViewModel": { "rendererContext": { "commandContext": {
+            "onTap": { "innertubeCommand": { "showEngagementPanelEndpoint": {
+                "identifier": { "tag": "PAplaylist_collaborate" } } } } } } } });
+        let page = |banner: Option<serde_json::Value>| {
+            let mut list = json!({ "contents": [] });
+            if let Some(b) = banner {
+                list["header"] = json!({ "alertWithActionsRenderer": b });
+            }
+            json!({ "contents": { "twoColumnBrowseResultsRenderer": {
+                "tabs": [{ "tabRenderer": { "content": { "sectionListRenderer": { "contents": [
+                    { "musicResponsiveHeaderRenderer": { "facepile": facepile } }
+                ] } } } }],
+                "secondaryContents": { "sectionListRenderer": list }
+            } } })
+        };
+        let banner = json!({
+            "alertMessage": { "runs": [{ "text": "You have permission to add songs and videos" }] },
+            "icon": { "iconType": "PEOPLE" }
+        });
+        let saved = parse_playlist(&page(None));
+        assert!(saved.collaborative && !saved.contributor);
+        let member = parse_playlist(&page(Some(banner.clone())));
+        assert!(member.collaborative && member.contributor);
+        // Only where YouTube puts it: the same banner anywhere else on the page doesn't count.
+        let mut elsewhere = page(None);
+        elsewhere["contents"]["twoColumnBrowseResultsRenderer"]["tabs"][0]["tabRenderer"]
+            ["content"]["sectionListRenderer"]["header"] =
+            json!({ "alertWithActionsRenderer": banner });
+        assert!(!parse_playlist(&elsewhere).contributor);
+        // No banner, but the rows carry the members' votes.
+        let mut voted = page(None);
+        voted["contents"]["twoColumnBrowseResultsRenderer"]["secondaryContents"]
+            ["sectionListRenderer"]["contents"] = json!([{ "musicPlaylistShelfRenderer": {
+                "contents": [{ "musicResponsiveListItemRenderer": { "engagementBar": {
+                    "engagementBarViewModel": { "actions": [{ "votingViewModel": {} }] } } } }]
+            } }]);
+        assert!(parse_playlist(&voted).contributor);
+    }
+
     /// An owned playlist's page carries a suggestions section ("add more to this playlist") with a
     /// continuation of its own. Paging that appended recommended songs to the track list — a
     /// 6-track playlist showed 13. Only the track shelf's own token counts.
@@ -2155,6 +2301,8 @@ mod tests {
         assert_eq!(a.description.as_deref(), Some("Iceman is one of three studio albums."));
         assert_eq!(a.items.len(), 1);
         assert_eq!(a.items[0].video_id, "trk1");
+        // #664: the header's year rides on every track, for the player.
+        assert_eq!(a.items[0].year.as_deref(), Some("2026"));
         // Track row has no thumbnail of its own → falls back to the album cover (for the player bar).
         assert_eq!(a.items[0].thumbnail.as_deref(), Some("cover_big.jpg"));
         // The album's own OLAK id from the track rows — never the carousel's other-album id.
@@ -2501,6 +2649,7 @@ mod tests {
         assert_eq!(first.title, "Ep. 5 We're Live!");
         assert_eq!(first.artists, "Lemonade Stand");
         assert!(!first.is_video, "\"hide music videos\" would drop every episode");
+        assert!(first.is_episode, "the player shows the podcast controls off this");
         assert!(first.thumbnail.as_deref().unwrap().contains("xOXghljqUGw"));
         // A continuation has no header, so no show name, but the rows still come through.
         assert_eq!(parse_playlist_continuation(&root).items.len(), 2);
@@ -2587,5 +2736,26 @@ mod tests {
         assert_eq!(s[0].items[1].color, "#606060");
         assert_eq!(s[1].items.len(), 1);
         assert_eq!(s[1].items[0].title, "Jazz");
+    }
+
+    /// A WEB search with the Live filter (query "music", 2026-11-06, trimmed to four rows): two
+    /// official artist channels, two of the re-upload channels that make up the rest.
+    #[test]
+    fn live_search_keeps_the_on_air_rows_and_flags_official_artists() {
+        let root: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/search_web_live_now.json"))
+                .unwrap();
+        let live = parse_live_search(&root);
+        assert_eq!(live.len(), 4);
+        let official: Vec<_> =
+            live.iter().filter(|l| l.official).map(|l| l.item.subtitle.as_deref()).collect();
+        assert_eq!(official, [Some("Cafe Music BGM channel"), Some("Lofi Girl")]);
+        let lofi = live.iter().find(|l| l.item.subtitle.as_deref() == Some("Lofi Girl")).unwrap();
+        assert_eq!(lofi.watching, 522);
+        assert_eq!(lofi.item.kind, "song");
+        assert!(lofi.item.thumbnail.as_deref().unwrap().contains("/vi/0sfDth4lMLc/"));
+        assert!(lofi.item.artist_runs[0].id.as_deref().unwrap().starts_with("UC"));
+        // Thousands separators are not digits of their own.
+        assert!(live.iter().any(|l| l.watching == 1822));
     }
 }

@@ -1,9 +1,15 @@
 //! High-level endpoint facade over the transport. context/03, 08.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use futures_util::future::join_all;
 use serde::Serialize;
 
 use crate::blocklist;
 use crate::clients::YouTubeClient;
+use crate::ctoken;
 use crate::models::browse::{
     self, AlbumPage, ArtistPage, BrowseItem, HistoryGroup, HomePage, MoodSection,
     PlaylistContinuation, PlaylistPage, PlaylistSort, PlaylistSuggestions, SearchResults,
@@ -26,10 +32,16 @@ pub const FILTER_SONG: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
 pub const FILTER_VIDEO: &str = "EgWKAQIQAWoKEAkQChAFEAMQBA%3D%3D";
 pub const FILTER_ALBUM: &str = "EgWKAQIYAWoKEAkQChAFEAMQBA%3D%3D";
 pub const FILTER_ARTIST: &str = "EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D";
+/// YouTube's (not YouTube Music's) search filter for broadcasts on air. Only the WEB client's
+/// search understands it.
+pub const FILTER_LIVE_NOW: &str = "EgJAAQ%3D%3D";
 pub const FILTER_COMMUNITY_PLAYLIST: &str = "EgeKAQQoAEABagoQAxAEEAoQCRAF";
 
 /// A comment's like/unlike/dislike/undislike and delete: `{context, actions: [<token>]}`.
 pub const COMMENT_ACTION_PATH: &str = "comment/perform_comment_action";
+
+const COLLAB_UNLISTED_WAIT: Duration = Duration::from_secs(45);
+const COLLAB_UNLISTED_RETRY: Duration = Duration::from_secs(2);
 
 impl InnerTube {
     /// `/player` for one client. context/03, context/06.
@@ -223,6 +235,21 @@ impl InnerTube {
         Ok(browse::parse_search_cards(&value))
     }
 
+    /// Broadcasts on air for `query`, from YouTube's search with its Live filter (#424). `client`
+    /// is the WEB client: YouTube Music's own search returns no live marker at all. Anonymous,
+    /// like every search that records no history.
+    pub async fn live_now(
+        &self,
+        client: &YouTubeClient,
+        query: &str,
+    ) -> Result<Vec<browse::LiveVideo>, Error> {
+        let value = self.search_raw(client, query, Some(FILTER_LIVE_NOW), false).await?;
+        let mut live = browse::parse_live_search(&value);
+        let blocked = self.blocked();
+        live.retain(|l| !blocked.blocks_card(&l.item));
+        Ok(live)
+    }
+
     /// Up-next queue / radio for a video. context/08. Uses the metadata client.
     ///
     /// `video_id` is optional: an artist/mood radio is a playlist id with no seed track
@@ -251,13 +278,34 @@ impl InnerTube {
         };
         let value = self.post("next", metadata_client, &body, true).await?;
         let mut next = metadata::parse_next(&value);
-        // The seed itself survives: "start radio from this video" must still open on that video,
-        // and the track already playing is never yanked out from under the user.
         if self.hide_videos() {
-            next.items.retain(|i| !i.is_video || Some(i.video_id.as_str()) == video_id);
+            drop_video_rows(&mut next.items, video_id);
         }
         self.drop_blocked_songs(&mut next.items, video_id);
         Ok(next)
+    }
+
+    /// The videoId YouTube redirects `video_id` to, if it redirects at all. Some region-locked
+    /// tracks are aliased to a twin upload that plays in the caller's region, and only resolving
+    /// the URL follows that alias: the watch page and `navigation/resolve_url` answer with the
+    /// twin, while `/player` and `/next` keep answering for the dead id (live-checked 2026-11-19,
+    /// `uUaexHgTsUU` to `0bsObTAGYqM`). Anonymous, like the watch page that showed it.
+    pub async fn watch_redirect(
+        &self,
+        client: &YouTubeClient,
+        video_id: &str,
+    ) -> Result<Option<String>, Error> {
+        #[derive(Serialize)]
+        struct Body {
+            context: Context,
+            url: String,
+        }
+        let body = Body {
+            context: self.context_anonymous(client),
+            url: format!("https://music.youtube.com/watch?v={video_id}"),
+        };
+        let value = self.post_no_heal("navigation/resolve_url", client, &body, false).await?;
+        Ok(redirect_target(&value, video_id))
     }
 
     // --- comments. Reads go through `next`: a comments token sent to `browse` is answered with
@@ -871,6 +919,54 @@ impl InnerTube {
         Ok(browse::parse_playlist_continuation(&value))
     }
 
+    /// The next page of playlist tracks plus, while `total` says the list runs that far, the pages
+    /// after it, requested together (#536). Those are asked for by position (`ctoken::at`), so
+    /// walking a long list takes a quarter of the round trips: past page 1, a 2,000-track playlist
+    /// is 5 instead of 19.
+    ///
+    /// Answers what `playlist_continuation` would after walking the same pages: their rows in order
+    /// and the last one's token. A built page that does not carry on from the one before is
+    /// dropped along with everything after it, so the worst case is the old one page per call.
+    pub async fn playlist_pages(
+        &self,
+        client: &YouTubeClient,
+        token: &str,
+        total: usize,
+    ) -> Result<PlaylistContinuation, Error> {
+        let start = ctoken::position(token).filter(|_| !AHEAD_OFF.load(Ordering::Relaxed));
+        let built: Vec<(u64, String)> = start
+            .into_iter()
+            .flat_map(|s| (1..PAGES_AHEAD).map(move |k| s + k * PAGE_ROWS))
+            .take_while(|p| *p < total as u64)
+            .filter_map(|p| Some((p, ctoken::at(token, p)?)))
+            .collect();
+        let (first, rest) = tokio::join!(
+            self.playlist_continuation(client, token),
+            join_all(built.iter().map(|(_, t)| self.playlist_continuation(client, t)))
+        );
+        let mut out = first?;
+        for ((at, _), page) in built.iter().zip(rest) {
+            let joined = match page {
+                Ok(page) => join_page(&mut out, *at, page),
+                // ponytail: a timeout counts too, and only costs the speed-up for the session.
+                Err(e) => Err(e.to_string()),
+            };
+            match joined {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(why) => {
+                    tracing::warn!(
+                        "playlist page built for position {at} did not join up ({why}), \
+                         walking one page at a time from now on"
+                    );
+                    AHEAD_OFF.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Suggestions for a playlist you own (#395). `token` is the page's `suggestions`, a previous
     /// batch's `refresh`, or `None` when the page offered no shelf.
     ///
@@ -1052,6 +1148,13 @@ impl InnerTube {
     ///
     /// Returns `false` when the track is already in the playlist: YouTube refuses the add (see
     /// `edit_rejection`) rather than storing a second copy, unless `allow_duplicates` asks for one.
+    ///
+    /// Adding is the one edit the app offers on any playlist, saved ones from other people
+    /// included, so a 401/403 here is YouTube saying the list isn't this account's to edit
+    /// (`Error::PlaylistNotEditable`), not a dead session. It never wakes the healer: a heal signs
+    /// in again, and the UI took that for an account switch mid-add (#651). ponytail: a session
+    /// that really went stale reads as a refusal here too, but every add follows a library or
+    /// playlist read that heals it.
     pub async fn playlist_add(
         &self,
         client: &YouTubeClient,
@@ -1059,12 +1162,32 @@ impl InnerTube {
         video_id: &str,
         allow_duplicates: bool,
     ) -> Result<bool, Error> {
-        match self
-            .edit_playlist(client, playlist_id, add_video_action(video_id, allow_duplicates))
-            .await
-        {
-            Ok(()) => Ok(true),
+        let action = vec![add_video_action(video_id, allow_duplicates)];
+        match self.edit_playlist_value(client, playlist_id, action, false).await {
+            Ok(_) => Ok(true),
             Err(Error::AlreadyInPlaylist) => Ok(false),
+            Err(Error::Http(e)) if e.status().is_some_and(|s| s == 401 || s == 403) => {
+                Err(Error::PlaylistNotEditable)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Like [`Self::playlist_add`] with duplicates refused, returning the new row's `setVideoId`
+    /// when YouTube accepted the add (`Ok(None)` means the playlist already holds the track).
+    pub async fn playlist_add_handle(
+        &self,
+        client: &YouTubeClient,
+        playlist_id: &str,
+        video_id: &str,
+    ) -> Result<Option<String>, Error> {
+        let action = vec![add_video_action(video_id, false)];
+        match self.edit_playlist_value(client, playlist_id, action, false).await {
+            Ok(value) => Ok(Some(added_handles(&value).remove(video_id).unwrap_or_default())),
+            Err(Error::AlreadyInPlaylist) => Ok(None),
+            Err(Error::Http(e)) if e.status().is_some_and(|s| s == 401 || s == 403) => {
+                Err(Error::PlaylistNotEditable)
+            }
             Err(e) => Err(e),
         }
     }
@@ -1072,13 +1195,35 @@ impl InnerTube {
     /// Add many videos in one `browse/edit_playlist` call, in order. The edit is all or nothing,
     /// and one track the playlist already holds fails the whole batch (`edit_rejection`), so the
     /// caller passes only videos it knows are new. Used by the Spotify import (#375).
+    ///
+    /// Answers each video with the `setVideoId` its new row got (what a move or removal of it
+    /// needs), empty where the reply didn't say.
     pub async fn playlist_add_many(
         &self,
         client: &YouTubeClient,
         playlist_id: &str,
         video_ids: &[String],
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<(String, String)>, Error> {
         let actions = video_ids.iter().map(|v| add_video_action(v, false)).collect();
+        let value = self.edit_playlist_value(client, playlist_id, actions, true).await?;
+        let handles = added_handles(&value);
+        Ok(video_ids
+            .iter()
+            .map(|v| (v.clone(), handles.get(v.as_str()).cloned().unwrap_or_default()))
+            .collect())
+    }
+
+    /// Several moves in one `edit_playlist` request, applied in order: `(setVideoId, the
+    /// setVideoId it goes before)`, `None` for the end. All or nothing: one handle that is no
+    /// longer in the playlist fails the lot (progress/notes/youtube-playlist-move-batch.md).
+    pub async fn playlist_move_many(
+        &self,
+        client: &YouTubeClient,
+        playlist_id: &str,
+        moves: &[(String, Option<String>)],
+    ) -> Result<(), Error> {
+        let actions =
+            moves.iter().map(|(h, before)| move_video_action(h, before.as_deref())).collect();
         self.edit_playlist_actions(client, playlist_id, actions).await
     }
 
@@ -1119,6 +1264,22 @@ impl InnerTube {
             })
             .collect();
         self.edit_playlist_actions(client, playlist_id, actions).await
+    }
+
+    /// Move a video in a playlist before another video (or to the end if successor is None).
+    pub async fn playlist_move(
+        &self,
+        client: &YouTubeClient,
+        playlist_id: &str,
+        set_video_id: &str,
+        before_set_video_id: Option<&str>,
+    ) -> Result<(), Error> {
+        self.edit_playlist_actions(
+            client,
+            playlist_id,
+            vec![move_video_action(set_video_id, before_set_video_id)],
+        )
+        .await
     }
 
     /// Store a sort order on a playlist you own, so every other client on the account shows the
@@ -1259,6 +1420,7 @@ impl InnerTube {
                     "action": "ACTION_REMOVE_CUSTOM_THUMBNAIL",
                     "deletedCustomThumbnail": custom_thumbnail_key(),
                 })],
+                true,
             )
             .await
             .map_err(cover_refusal)?;
@@ -1280,14 +1442,16 @@ impl InnerTube {
         playlist_id: &str,
         actions: Vec<serde_json::Value>,
     ) -> Result<(), Error> {
-        self.edit_playlist_value(client, playlist_id, actions).await.map(|_| ())
+        self.edit_playlist_value(client, playlist_id, actions, true).await.map(|_| ())
     }
 
+    /// `heal`: whether a 401/403 may wake the session healer (see [`InnerTube::post_no_heal`]).
     async fn edit_playlist_value(
         &self,
         client: &YouTubeClient,
         playlist_id: &str,
         actions: Vec<serde_json::Value>,
+        heal: bool,
     ) -> Result<serde_json::Value, Error> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -1301,10 +1465,153 @@ impl InnerTube {
             playlist_id: strip_vl(playlist_id).to_owned(),
             actions,
         };
-        let value = self.post("browse/edit_playlist", client, &body, true).await?;
+        let value = if heal {
+            self.post("browse/edit_playlist", client, &body, true).await?
+        } else {
+            self.post_no_heal("browse/edit_playlist", client, &body, true).await?
+        };
         match edit_rejection(&value) {
             Some(e) => Err(e),
             None => Ok(value),
+        }
+    }
+
+    /// Open a playlist you own to collaborators and answer its invite link.
+    ///
+    /// `wait_for_privacy`: the playlist was `PRIVATE` a moment ago and has just been made
+    /// `UNLISTED`. YouTube answers 400 until that change has spread, so keep asking for a while.
+    ///
+    /// A success with no usable link in it is closed again rather than left open with nothing to
+    /// share: this call is what opened it. Either refusal is [`Error::CollaborationRefused`].
+    pub async fn playlist_enable_collaboration(
+        &self,
+        client: &YouTubeClient,
+        playlist_id: &str,
+        wait_for_privacy: bool,
+    ) -> Result<String, Error> {
+        let max_wait = if wait_for_privacy { COLLAB_UNLISTED_WAIT } else { Duration::ZERO };
+        let link =
+            self.request_invite_link(client, playlist_id, max_wait, COLLAB_UNLISTED_RETRY).await?;
+        if let Some(link) = link {
+            return Ok(link);
+        }
+        tracing::warn!("collaboration turned on without a usable invite link, closing it again");
+        if let Err(e) = self.playlist_disable_collaboration(client, playlist_id).await {
+            tracing::warn!(error = %e, "could not close the playlist to collaborators again");
+        }
+        Err(Error::CollaborationRefused)
+    }
+
+    /// Another invite link for a playlist already open to collaborators. Every call mints a new
+    /// one: ytmusicapi documents a fresh `joinCollaborationToken` each time. A reply without a
+    /// usable link is [`Error::CollaborationRefused`] and nothing more: closing here would drop
+    /// everyone who has joined.
+    pub async fn playlist_invite_link(
+        &self,
+        client: &YouTubeClient,
+        playlist_id: &str,
+    ) -> Result<String, Error> {
+        self.request_invite_link(client, playlist_id, Duration::ZERO, COLLAB_UNLISTED_RETRY)
+            .await?
+            .ok_or(Error::CollaborationRefused)
+    }
+
+    /// `ACTION_CREATE_COLLABORATION_INVITE_LINK`, asked again on a 400 until `max_wait` is up.
+    /// `None`: YouTube said yes but sent no usable link.
+    async fn request_invite_link(
+        &self,
+        client: &YouTubeClient,
+        playlist_id: &str,
+        max_wait: Duration,
+        retry_every: Duration,
+    ) -> Result<Option<String>, Error> {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        let mut attempts = 0usize;
+        let value = loop {
+            attempts += 1;
+            let action = serde_json::json!({ "action": "ACTION_CREATE_COLLABORATION_INVITE_LINK" });
+            match self.edit_playlist_value(client, playlist_id, vec![action], true).await {
+                Ok(value) => break value,
+                Err(Error::Http(e)) if e.status() == Some(reqwest::StatusCode::BAD_REQUEST) => {
+                    if tokio::time::Instant::now() + retry_every > deadline {
+                        tracing::warn!(attempts, "invite link refused with HTTP 400");
+                        return Err(Error::CollaborationRefused);
+                    }
+                    tokio::time::sleep(retry_every).await;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        if attempts > 1 {
+            tracing::info!(attempts, "invite link came through once the privacy change spread");
+        }
+        Ok(metadata::find_first_str(&value, "collaborationInviteLink")
+            .filter(|url| is_youtube_invite_url(url)))
+    }
+
+    /// Close a playlist you own to collaborators. YouTube drops everyone who joined, and its
+    /// invite links stop working.
+    ///
+    /// Closing one that is already closed answers 403 (ytmusicapi documents it), and closed is
+    /// what was asked for, so that is `Ok`. It never wakes the healer for the same reason as
+    /// [`InnerTube::playlist_add`]. ponytail: a session that really went stale reads as closed
+    /// here too, but the dialog this comes from sits on a playlist page whose read heals it.
+    pub async fn playlist_disable_collaboration(
+        &self,
+        client: &YouTubeClient,
+        playlist_id: &str,
+    ) -> Result<(), Error> {
+        let action = serde_json::json!({
+            "action": "ACTION_SET_CLOSED_TO_CONTRIBUTIONS",
+            "closedToContributions": true,
+        });
+        match self.edit_playlist_value(client, playlist_id, vec![action], false).await {
+            Ok(_) => Ok(()),
+            Err(Error::Http(e)) if e.status() == Some(reqwest::StatusCode::FORBIDDEN) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Join a collaborative playlist with the `jct` token from its invite link, which also puts
+    /// it in the library. A token YouTube won't take is [`Error::InviteInvalid`]. Never wakes the
+    /// healer, so a 401 can't pass for a dead session.
+    ///
+    /// A 401 is ambiguous. ytmusicapi documents it for a collaborator already, but YouTube
+    /// answers the same for a link whose playlist has been closed to collaborators since (seen
+    /// 2026-11-29). Being a collaborator means two people are in, and that marks the page
+    /// collaborative; a closed playlist, or one nobody has joined, isn't marked, so that is
+    /// [`Error::InviteInvalid`]. A marked one is `Ok(false)`: maybe a collaborator already, but
+    /// the mark is the playlist's, not this account's, so the caller confirms it (the library
+    /// holds every playlist this account has joined).
+    pub async fn playlist_join_collaboration(
+        &self,
+        client: &YouTubeClient,
+        playlist_id: &str,
+        token: &str,
+    ) -> Result<bool, Error> {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(Error::InviteInvalid);
+        }
+        let action = serde_json::json!({
+            "action": "ACTION_JOIN_COLLABORATION",
+            "joinCollaborationToken": token,
+        });
+        match self.edit_playlist_value(client, playlist_id, vec![action], false).await {
+            Ok(_) => Ok(true),
+            Err(Error::Http(e)) => match e.status().map(|s| s.as_u16()) {
+                Some(401) => {
+                    let browse_id = format!("VL{}", strip_vl(playlist_id));
+                    if self.playlist(client, &browse_id, None).await?.collaborative {
+                        Ok(false)
+                    } else {
+                        Err(Error::InviteInvalid)
+                    }
+                }
+                Some(400 | 403 | 404) => Err(Error::InviteInvalid),
+                _ => Err(Error::Http(e)),
+            },
+            Err(e) => Err(e),
         }
     }
 
@@ -1370,6 +1677,81 @@ impl InnerTube {
         self.post(path, client, &body, true).await?;
         Ok(())
     }
+}
+
+/// Pages `playlist_pages` has in flight at once: the real one and the ones built from it.
+/// ponytail: small and fixed on purpose. These are the requests a walk makes anyway, only
+/// overlapping, and a bigger burst looks more like a bot.
+const PAGES_AHEAD: u64 = 4;
+
+/// Rows on one playlist page. A page spans at least this many positions (more where YouTube skips
+/// rows), so pages built this far apart overlap a little and never leave a gap.
+const PAGE_ROWS: u64 = 100;
+
+/// Set once a built page fails to join up, and never cleared: the rest of the session walks one
+/// page at a time, as before #536.
+/// ponytail: process-wide, so one odd playlist turns it off for all of them until a restart.
+static AHEAD_OFF: AtomicBool = AtomicBool::new(false);
+
+/// The watch target of a `navigation/resolve_url` answer, when it is not the id asked about.
+fn redirect_target(response: &serde_json::Value, video_id: &str) -> Option<String> {
+    let id = response.pointer("/endpoint/watchEndpoint/videoId")?.as_str()?;
+    (id != video_id).then(|| id.to_owned())
+}
+
+/// "Hide music videos" on a `/next` page. The seed always stays: "start radio from this video"
+/// opens on that video, and the track already playing is never yanked out from under the user.
+///
+/// A page seeded on a video that the filter would leave with nothing but the seed is kept whole.
+/// YouTube builds a music video's radio entirely out of videos, so filtering it reads as "no
+/// radio" for something the user chose to play (#586). Unseeded pages and audio seeds filter as
+/// usual.
+fn drop_video_rows(items: &mut Vec<SongItem>, seed: Option<&str>) {
+    let is_seed = |i: &SongItem| Some(i.video_id.as_str()) == seed;
+    let from_video = items.iter().any(|i| is_seed(i) && i.is_video);
+    if from_video && items.iter().all(|i| i.is_video) {
+        return;
+    }
+    items.retain(|i| !i.is_video || is_seed(i));
+}
+
+/// Appends `page`, built for position `at`, to `out` if it carries on from it. `Ok(false)`: `out`
+/// already reached the end, so there is nothing to join. `Err`: it does not line up, and `out` is
+/// left as it was.
+///
+/// The rows `out` holds past `at` come again at the top of `page`, and are dropped there. Anything
+/// else `page` repeats means YouTube answered some other position.
+fn join_page(
+    out: &mut PlaylistContinuation,
+    at: u64,
+    page: PlaylistContinuation,
+) -> Result<bool, String> {
+    let Some(next) = out.continuation.as_deref() else { return Ok(false) };
+    let end = ctoken::position(next).ok_or("the page before it has no position")?;
+    if end < at {
+        return Err(format!("the page before it ends at {end}"));
+    }
+    if page.items.is_empty() {
+        return Err("no rows".into());
+    }
+    // A page of n rows spans at least n positions, so its own token says where it really started.
+    if let Some(after) = page.continuation.as_deref() {
+        match ctoken::position(after) {
+            Some(after) if after >= at + page.items.len() as u64 => {}
+            other => return Err(format!("its own token says {other:?}")),
+        }
+    }
+    let key = |s: &SongItem| s.set_video_id.clone().unwrap_or_else(|| s.video_id.clone());
+    let overlap = out.items.len().min((end - at) as usize);
+    let tail: HashSet<String> = out.items[out.items.len() - overlap..].iter().map(key).collect();
+    let fresh = page.items.iter().position(|s| !tail.contains(&key(s))).unwrap_or(page.items.len());
+    let seen: HashSet<String> = out.items.iter().map(key).collect();
+    if page.items[fresh..].iter().any(|s| seen.contains(&key(s))) {
+        return Err("it repeats rows from earlier".into());
+    }
+    out.items.extend(page.items.into_iter().skip(fresh));
+    out.continuation = page.continuation;
+    Ok(true)
 }
 
 /// Starts a `PlaylistSuggestions::refresh` that continues the playlist's radio rather than YouTube's
@@ -1473,6 +1855,44 @@ fn add_video_action(video_id: &str, allow_duplicates: bool) -> serde_json::Value
     action
 }
 
+/// `videoId` to the `setVideoId` of its new row, from an add's reply.
+fn added_handles(v: &serde_json::Value) -> HashMap<&str, String> {
+    v["playlistEditResults"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let d = &r["playlistEditVideoAddedResultData"];
+            Some((d["videoId"].as_str()?, d["setVideoId"].as_str()?.to_owned()))
+        })
+        .collect()
+}
+
+fn move_video_action(set_video_id: &str, before: Option<&str>) -> serde_json::Value {
+    let mut action = serde_json::json!({
+        "action": "ACTION_MOVE_VIDEO_BEFORE",
+        "setVideoId": set_video_id,
+    });
+    if let Some(before) = before {
+        action["movedSetVideoIdSuccessor"] = before.into();
+    }
+    action
+}
+
+/// An invite link worth handing out: https, on a YouTube host.
+fn is_youtube_invite_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtu.be"
+}
+
 /// `browse/edit_playlist` answers HTTP 200 even when it applies nothing: the refusal is
 /// `"status": "STATUS_FAILED"` in the body. Adding a track the playlist already holds is the
 /// common one, and YouTube marks it by offering an "Add anyway" button whose endpoint repeats the
@@ -1493,6 +1913,77 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_redirected_watch_url_names_its_twin() {
+        let v = serde_json::from_str(include_str!("../tests/fixtures/resolve_url_redirect.json"))
+            .unwrap();
+        assert_eq!(redirect_target(&v, "uUaexHgTsUU").as_deref(), Some("0bsObTAGYqM"));
+        // A playable id resolves to itself, and a channel or a refusal has no watch target.
+        assert_eq!(redirect_target(&v, "0bsObTAGYqM"), None);
+        assert_eq!(redirect_target(&json!({"endpoint": {"browseEndpoint": {}}}), "x"), None);
+        assert_eq!(redirect_target(&json!({}), "x"), None);
+    }
+
+    #[test]
+    fn hiding_videos_never_empties_a_radio() {
+        let row =
+            |id: &str, is_video| SongItem { video_id: id.into(), is_video, ..SongItem::default() };
+        let ids = |items: &[SongItem]| items.iter().map(|i| i.video_id.clone()).collect::<Vec<_>>();
+
+        // A mixed page loses its videos, but not the seed.
+        let mut mixed = vec![row("seed", true), row("a", false), row("v", true), row("b", false)];
+        drop_video_rows(&mut mixed, Some("seed"));
+        assert_eq!(ids(&mixed), ["seed", "a", "b"]);
+
+        // A music video's radio is all videos (#586): kept whole.
+        let all = vec![row("seed", true), row("v1", true), row("v2", true)];
+        let mut page = all.clone();
+        drop_video_rows(&mut page, Some("seed"));
+        assert_eq!(page, all);
+
+        // Only when the seed is that video: unseeded, or seeded on a song, the videos go.
+        let mut page = all.clone();
+        drop_video_rows(&mut page, None);
+        assert!(page.is_empty());
+        let mut page = vec![row("song", false), row("v1", true), row("v2", true)];
+        drop_video_rows(&mut page, Some("song"));
+        assert_eq!(ids(&page), ["song"]);
+    }
+
+    #[test]
+    fn built_pages_join_only_where_they_carry_on() {
+        let rows = |r: std::ops::Range<u32>| -> Vec<SongItem> {
+            r.map(|i| SongItem { set_video_id: Some(format!("S{i}")), ..SongItem::default() })
+                .collect()
+        };
+        let page = |r, at: Option<u64>| PlaylistContinuation {
+            items: rows(r),
+            continuation: at.map(|p| ctoken::at(ctoken::SAMPLE, p).unwrap()),
+        };
+        // Rows 0..100 sat on positions 0..103, so the page built for 100 opens on rows 97..100.
+        let mut out = page(0..100, Some(103));
+        assert_eq!(join_page(&mut out, 100, page(97..197, Some(203))), Ok(true));
+        assert_eq!(out.items, rows(0..197));
+        assert_eq!(out.continuation.as_deref().and_then(ctoken::position), Some(203));
+
+        // The last page: no token after it, and nothing to join once the list has ended.
+        assert_eq!(join_page(&mut out, 200, page(197..240, None)), Ok(true));
+        assert_eq!(out.items.len(), 240);
+        assert_eq!(join_page(&mut out, 300, page(240..250, None)), Ok(false));
+
+        let fresh = || page(0..100, Some(103));
+        // A gap: the first page ends before the built one starts.
+        assert!(join_page(&mut fresh(), 200, page(150..250, Some(303))).is_err());
+        // The position ignored: page 1 again, which says so in its own token too.
+        assert!(join_page(&mut fresh(), 100, page(0..100, Some(103))).is_err());
+        // Rows from well before the overlap.
+        assert!(join_page(&mut fresh(), 100, page(50..150, Some(203))).is_err());
+        assert!(join_page(&mut fresh(), 100, page(0..0, Some(103))).is_err());
+        let mut failed = fresh();
+        let _ = join_page(&mut failed, 100, page(50..150, Some(203)));
+        assert_eq!(failed.items, rows(0..100), "a page that doesn't join leaves the rows alone");
+    }
+
+    #[test]
     fn add_video_action_json() {
         assert_eq!(
             add_video_action("dQw4w9WgXcQ", false),
@@ -1504,6 +1995,25 @@ mod tests {
                 "action": "ACTION_ADD_VIDEO",
                 "addedVideoId": "dQw4w9WgXcQ",
                 "dedupeOption": "DEDUPE_OPTION_SKIP"
+            })
+        );
+    }
+
+    #[test]
+    fn move_video_action_json() {
+        assert_eq!(
+            move_video_action("SET_123", Some("SET_456")),
+            json!({
+                "action": "ACTION_MOVE_VIDEO_BEFORE",
+                "setVideoId": "SET_123",
+                "movedSetVideoIdSuccessor": "SET_456"
+            })
+        );
+        assert_eq!(
+            move_video_action("SET_123", None),
+            json!({
+                "action": "ACTION_MOVE_VIDEO_BEFORE",
+                "setVideoId": "SET_123"
             })
         );
     }
@@ -1536,6 +2046,10 @@ mod tests {
             "setVideoId": "56B44F6D10557CC6", "videoId": "dQw4w9WgXcQ" } }],
             "status": "STATUS_SUCCEEDED" });
         assert!(edit_rejection(&ok).is_none());
+        assert_eq!(
+            added_handles(&ok).get("dQw4w9WgXcQ").map(String::as_str),
+            Some("56B44F6D10557CC6")
+        );
 
         let dup = json!({ "actions": [{ "addToToastAction": { "item": {
             "notificationActionRenderer": { "actionButton": { "buttonRenderer": {
@@ -1703,6 +2217,23 @@ mod tests {
         assert!(matches!(it.comments(&web(), "vid").await, Err(Error::Http(_))));
         assert_eq!(server.requests().len(), 1);
         no_heal(&it).await;
+    }
+
+    /// #651: someone else's playlist refuses the add. That is the answer, not a dead session to heal
+    /// (a heal would sit out its 90 s timeout here, hence the short one).
+    #[tokio::test]
+    async fn an_add_to_someone_elses_playlist_is_refused_without_healing() {
+        for status in [401, 403] {
+            let server = MockServer::start(move |_| (status, "{}".into()));
+            let it = it_against(&server, true);
+            let client = web();
+            let add = it.playlist_add(&client, "VLPLtheirs", "vid", false);
+            let got =
+                tokio::time::timeout(Duration::from_secs(5), add).await.expect("no heal wait");
+            assert!(matches!(got, Err(Error::PlaylistNotEditable)), "{status}: {got:?}");
+            assert_eq!(server.requests().len(), 1);
+            no_heal(&it).await;
+        }
     }
 
     #[tokio::test]
@@ -2146,6 +2677,206 @@ mod tests {
             assert_eq!(body["actions"], json!([TOKEN]), "{{context, actions: [token]}}");
             assert!(body.get("context").is_some());
             assert!(as_account(&sent[0]), "an action is the account's own");
+        }
+    }
+
+    const CLOSE_ACTION: &str =
+        r#"[{"action":"ACTION_SET_CLOSED_TO_CONTRIBUTIONS","closedToContributions":true}]"#;
+
+    #[tokio::test]
+    async fn enable_collaboration_posts_invite_action_and_returns_valid_link() {
+        let server = MockServer::start(|_: &Seen| {
+            (
+                200,
+                r#"{"status":"STATUS_SUCCEEDED","collaborationInviteLink":"https://music.youtube.com/playlist?list=PL123&jct=abc"}"#
+                    .into(),
+            )
+        });
+        let it = it_against(&server, true);
+        let link = it.playlist_enable_collaboration(&web(), "VLPL123", false).await.unwrap();
+        assert_eq!(link, "https://music.youtube.com/playlist?list=PL123&jct=abc");
+        let sent = server.requests();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].path.starts_with("/youtubei/v1/browse/edit_playlist"));
+        let body: serde_json::Value = serde_json::from_str(&sent[0].body).unwrap();
+        assert_eq!(body["playlistId"], "PL123");
+        assert_eq!(
+            body["actions"],
+            json!([{ "action": "ACTION_CREATE_COLLABORATION_INVITE_LINK" }])
+        );
+    }
+
+    /// Open with nothing to share is worse than closed: the playlist is closed again.
+    #[tokio::test]
+    async fn enable_collaboration_without_a_usable_link_closes_it_again() {
+        for reply in [
+            r#"{"status":"STATUS_SUCCEEDED"}"#,
+            r#"{"status":"STATUS_SUCCEEDED","collaborationInviteLink":"https://evil.example/playlist?jct=abc"}"#,
+            r#"{"status":"STATUS_SUCCEEDED","collaborationInviteLink":"http://youtube.com/playlist?jct=abc"}"#,
+        ] {
+            let server = MockServer::start(move |_: &Seen| (200, reply.to_owned()));
+            let it = it_against(&server, true);
+            let err = it.playlist_enable_collaboration(&web(), "PL123", false).await.unwrap_err();
+            assert!(matches!(err, Error::CollaborationRefused), "{reply}: {err:?}");
+            let sent = server.requests();
+            assert_eq!(sent.len(), 2, "{reply}: closed again");
+            let close: serde_json::Value = serde_json::from_str(&sent[1].body).unwrap();
+            assert_eq!(
+                close["actions"],
+                serde_json::from_str::<serde_json::Value>(CLOSE_ACTION).unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn enable_collaboration_retries_bad_request_while_privacy_propagates() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let server = MockServer::start(move |_: &Seen| {
+            let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < 2 {
+                (400, r#"{"error":{"code":400,"message":"Precondition check failed"}}"#.into())
+            } else {
+                (
+                    200,
+                    r#"{"status":"STATUS_SUCCEEDED","collaborationInviteLink":"https://www.youtube.com/playlist?list=PL123&jct=xyz"}"#
+                        .into(),
+                )
+            }
+        });
+        let it = it_against(&server, true);
+        let link = it
+            .request_invite_link(&web(), "PL123", Duration::from_secs(2), Duration::from_millis(10))
+            .await
+            .unwrap();
+        assert_eq!(link.as_deref(), Some("https://www.youtube.com/playlist?list=PL123&jct=xyz"));
+        assert_eq!(server.requests().len(), 3);
+    }
+
+    /// Another link for a playlist people may have joined: a reply without one must not close it.
+    #[tokio::test]
+    async fn invite_link_without_a_usable_link_leaves_collaboration_open() {
+        let server = MockServer::start(|_: &Seen| (200, r#"{"status":"STATUS_SUCCEEDED"}"#.into()));
+        let it = it_against(&server, true);
+        let err = it.playlist_invite_link(&web(), "PL123").await.unwrap_err();
+        assert!(matches!(err, Error::CollaborationRefused), "{err:?}");
+        assert_eq!(server.requests().len(), 1, "no close");
+    }
+
+    /// No privacy change to wait on: a 400 is the answer, asked once.
+    #[tokio::test]
+    async fn enable_collaboration_takes_a_bad_request_as_refusal_without_a_wait() {
+        let server = MockServer::start(|_: &Seen| {
+            (400, r#"{"error":{"code":400,"message":"Precondition check failed"}}"#.into())
+        });
+        let it = it_against(&server, true);
+        let err = it.playlist_enable_collaboration(&web(), "PL123", false).await.unwrap_err();
+        assert!(matches!(err, Error::CollaborationRefused), "{err:?}");
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn disable_collaboration_posts_closed_to_contributions() {
+        let server = MockServer::start(|_: &Seen| (200, r#"{"status":"STATUS_SUCCEEDED"}"#.into()));
+        let it = it_against(&server, true);
+        it.playlist_disable_collaboration(&web(), "VLPL123").await.unwrap();
+        let sent = server.requests();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].path.starts_with("/youtubei/v1/browse/edit_playlist"));
+        let body: serde_json::Value = serde_json::from_str(&sent[0].body).unwrap();
+        assert_eq!(body["playlistId"], "PL123");
+        assert_eq!(
+            body["actions"],
+            serde_json::from_str::<serde_json::Value>(CLOSE_ACTION).unwrap()
+        );
+    }
+
+    /// Closed already (turned off on the website, say) is a 403, and closed is what was asked.
+    #[tokio::test]
+    async fn disable_collaboration_takes_forbidden_as_already_closed() {
+        let server = MockServer::start(|_: &Seen| {
+            (403, r#"{"error":{"code":403,"message":"Forbidden"}}"#.into())
+        });
+        let it = it_against(&server, true);
+        it.playlist_disable_collaboration(&web(), "PL123").await.unwrap();
+        assert_eq!(server.requests().len(), 1, "no heal, no retry");
+    }
+
+    #[tokio::test]
+    async fn join_collaboration_posts_action_and_strips_vl() {
+        let server = MockServer::start(|_: &Seen| (200, r#"{"status":"STATUS_SUCCEEDED"}"#.into()));
+        let it = it_against(&server, true);
+        assert!(it.playlist_join_collaboration(&web(), "VLPL123", "  tok123  ").await.unwrap());
+        let sent = server.requests();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].path.starts_with("/youtubei/v1/browse/edit_playlist"));
+        let body: serde_json::Value = serde_json::from_str(&sent[0].body).unwrap();
+        assert_eq!(body["playlistId"], "PL123");
+        assert_eq!(
+            body["actions"],
+            json!([{ "action": "ACTION_JOIN_COLLABORATION", "joinCollaborationToken": "tok123" }])
+        );
+    }
+
+    #[tokio::test]
+    async fn join_collaboration_sends_nothing_for_an_empty_token() {
+        let server = MockServer::start(|_: &Seen| (200, r#"{"status":"STATUS_SUCCEEDED"}"#.into()));
+        let it = it_against(&server, true);
+        let err = it.playlist_join_collaboration(&web(), "VLPL123", "   ").await.unwrap_err();
+        assert!(matches!(err, Error::InviteInvalid), "{err:?}");
+        assert!(server.requests().is_empty());
+    }
+
+    /// 400, 403 and 404 are a link that no longer works, asked once.
+    #[tokio::test]
+    async fn join_collaboration_reads_the_refusals() {
+        for status in [400u16, 403, 404] {
+            let server = MockServer::start(move |_: &Seen| {
+                (status, format!(r#"{{"error":{{"code":{status}}}}}"#))
+            });
+            let got =
+                it_against(&server, true).playlist_join_collaboration(&web(), "PL123", "tok").await;
+            assert!(matches!(got, Err(Error::InviteInvalid)), "{status}: {got:?}");
+            assert_eq!(server.requests().len(), 1, "{status}: no heal, no retry");
+        }
+    }
+
+    /// A 401 answers both "a collaborator already" and "closed since the link was made", so the
+    /// page decides: only a playlist someone has joined is marked collaborative.
+    #[tokio::test]
+    async fn join_collaboration_takes_a_401_to_the_page() {
+        let header = |collab: bool| {
+            let facepile = if collab {
+                json!({ "avatarStackViewModel": { "rendererContext": { "commandContext": {
+                    "onTap": { "innertubeCommand": { "showEngagementPanelEndpoint": {
+                        "identifier": { "tag": "PAplaylist_collaborate" } } } } } } } })
+            } else {
+                json!({ "avatarStackViewModel": { "avatars": [{ "avatarViewModel": {} }] } })
+            };
+            json!({ "contents": { "sectionListRenderer": { "contents": [
+                { "musicResponsiveHeaderRenderer": { "facepile": facepile } }
+            ] } } })
+            .to_string()
+        };
+        for collab in [true, false] {
+            let page = header(collab);
+            let server = MockServer::start(move |req: &Seen| {
+                if req.path.contains("edit_playlist") {
+                    (401, r#"{"error":{"code":401}}"#.into())
+                } else {
+                    (200, page.clone())
+                }
+            });
+            let got =
+                it_against(&server, true).playlist_join_collaboration(&web(), "PL123", "tok").await;
+            if collab {
+                assert!(!got.unwrap(), "marked collaborative: already in");
+            } else {
+                assert!(matches!(got, Err(Error::InviteInvalid)), "not marked: closed, {got:?}");
+            }
+            let sent = server.requests();
+            assert_eq!(sent.len(), 2, "the join, then the page");
+            let browse: serde_json::Value = serde_json::from_str(&sent[1].body).unwrap();
+            assert_eq!(browse["browseId"], "VLPL123");
         }
     }
 }

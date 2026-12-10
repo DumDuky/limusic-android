@@ -605,6 +605,7 @@ fn page_of(title: Option<String>, artist: Option<String>, tracks: &[LocalTrack])
         playlist_id: None,
         in_library: false,
         sections: Vec::new(),
+        moved_to: None,
     }
 }
 
@@ -640,6 +641,7 @@ pub fn playback_data(video_id: &str, path: &str) -> Result<crate::orchestrator::
         duration: None,
         // A file on disk has no `musicVideoType`, and video mode skips local ids anyway.
         is_video: None,
+        is_episode: None,
         thumbnail: None,
         stream_client: "local".to_owned(),
     })

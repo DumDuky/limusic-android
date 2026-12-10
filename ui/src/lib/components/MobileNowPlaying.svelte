@@ -4,6 +4,8 @@
 		Alert02Icon,
 		ArrowDown01Icon,
 		FavouriteIcon,
+		GoBackward15SecIcon,
+		GoForward15SecIcon,
 		Maximize01Icon,
 		Minimize01Icon,
 		MusicNote01Icon,
@@ -25,10 +27,13 @@
 		playback,
 		cycleRepeat,
 		seekPlayback,
+		skipBy,
+		SKIP_SECS,
 		toggleNowPlayingRating
 	} from '$lib/player.svelte';
 	import { t } from '$lib/i18n.svelte';
 	import { thumb } from '$lib/thumb';
+	import SpeedPicker from './SpeedPicker.svelte';
 	import ArtistLine from './ArtistLine.svelte';
 	import TrackMenu from './TrackMenu.svelte';
 	import QueueList from './QueueList.svelte';
@@ -89,6 +94,9 @@
 	const local = $derived(!!playback.now && api.isLocalId(playback.now.videoId));
 	const shuffleOn = $derived(playback.queue.shuffle ?? false);
 	const repeat = $derived(playback.queue.repeat ?? 'off');
+	// A podcast episode swaps shuffle/repeat blanks for speed and ±15s skips (#500): the controls
+	// a podcast listener reaches for, in the places the song controls sit.
+	const episode = $derived(!!playback.now?.isEpisode);
 	const sourceName = $derived(playback.queue.sourceName || t('player.now_playing'));
 	const tabs = $derived(
 		local
@@ -324,25 +332,40 @@
 
 		<!-- Transport. Kept below the artwork so it is in the same place on every tab. -->
 		<div class="flex shrink-0 items-center justify-between px-6 pb-1 pt-2">
-			<button
-				type="button"
-				onclick={() => api.toggleShuffle()}
-				class="flex size-10 items-center justify-center rounded-full transition-colors active:scale-90 active:bg-muted {shuffleOn
-					? 'text-primary'
-					: 'text-muted-foreground'}"
-				aria-label={t('player.shuffle')}
-				aria-pressed={shuffleOn}
-			>
-				<HugeiconsIcon icon={ShuffleIcon} class="h-5 w-5" />
-			</button>
-			<button
-				type="button"
-				onclick={() => api.prevTrack()}
-				class="flex size-12 items-center justify-center rounded-full text-foreground transition-transform active:scale-90 active:bg-muted"
-				aria-label={t('player.previous')}
-			>
-				<HugeiconsIcon icon={PreviousIcon} class="h-7 w-7" />
-			</button>
+			{#if episode}
+				<SpeedPicker class="flex size-10 items-center justify-center rounded-full text-sm" />
+			{:else}
+				<button
+					type="button"
+					onclick={() => api.toggleShuffle()}
+					class="flex size-10 items-center justify-center rounded-full transition-colors active:scale-90 active:bg-muted {shuffleOn
+						? 'text-primary'
+						: 'text-muted-foreground'}"
+					aria-label={t('player.shuffle')}
+					aria-pressed={shuffleOn}
+				>
+					<HugeiconsIcon icon={ShuffleIcon} class="h-5 w-5" />
+				</button>
+			{/if}
+			{#if episode}
+				<button
+					type="button"
+					onclick={() => skipBy(-SKIP_SECS)}
+					class="flex size-12 items-center justify-center rounded-full text-foreground transition-transform active:scale-90 active:bg-muted"
+					aria-label={t('player.skip_back', { seconds: SKIP_SECS })}
+				>
+					<HugeiconsIcon icon={GoBackward15SecIcon} class="h-7 w-7" />
+				</button>
+			{:else}
+				<button
+					type="button"
+					onclick={() => api.prevTrack()}
+					class="flex size-12 items-center justify-center rounded-full text-foreground transition-transform active:scale-90 active:bg-muted"
+					aria-label={t('player.previous')}
+				>
+					<HugeiconsIcon icon={PreviousIcon} class="h-7 w-7" />
+				</button>
+			{/if}
 			<Button
 				variant="default"
 				size="icon"
@@ -357,17 +380,29 @@
 					class="h-7 w-7"
 				/>
 			</Button>
-			<button
-				type="button"
-				onclick={() => api.nextTrack()}
-				class="flex size-12 items-center justify-center rounded-full text-foreground transition-transform active:scale-90 active:bg-muted"
-				aria-label={t('player.next')}
-			>
-				<HugeiconsIcon icon={NextIcon} class="h-7 w-7" />
-			</button>
-			<button
-				type="button"
-				onclick={cycleRepeat}
+			{#if episode}
+				<button
+					type="button"
+					onclick={() => skipBy(SKIP_SECS)}
+					class="flex size-12 items-center justify-center rounded-full text-foreground transition-transform active:scale-90 active:bg-muted"
+					aria-label={t('player.skip_forward', { seconds: SKIP_SECS })}
+				>
+					<HugeiconsIcon icon={GoForward15SecIcon} class="h-7 w-7" />
+				</button>
+			{:else}
+				<button
+					type="button"
+					onclick={() => api.nextTrack()}
+					class="flex size-12 items-center justify-center rounded-full text-foreground transition-transform active:scale-90 active:bg-muted"
+					aria-label={t('player.next')}
+				>
+					<HugeiconsIcon icon={NextIcon} class="h-7 w-7" />
+				</button>
+			{/if}
+			{#if !episode}
+				<button
+					type="button"
+					onclick={cycleRepeat}
 				class="flex size-10 items-center justify-center rounded-full transition-colors active:scale-90 active:bg-muted {repeat !== 'off'
 					? 'text-primary'
 					: 'text-muted-foreground'}"
@@ -387,7 +422,8 @@
 					showAlt={repeat === 'one'}
 					class="h-5 w-5"
 				/>
-			</button>
+				</button>
+			{/if}
 		</div>
 
 		<!-- Tabs: the same three panes the desktop view carries in its side column. -->

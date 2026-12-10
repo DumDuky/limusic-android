@@ -1520,6 +1520,18 @@ export function seekPlayback(position: number): void {
 	api.seek(pos).catch(() => {});
 }
 
+/** The podcast transport's skip step (#500): one tap jumps this many seconds either way. */
+export const SKIP_SECS = 15;
+
+/** Jump ±[`SKIP_SECS`] from the displayed clock (the Android tick can lag behind the audio,
+ *  so the clock the user sees is the honest origin), clamped to the track. */
+export function skipBy(deltaSecs: number): void {
+	let target = playback.clock + deltaSecs;
+	if (target < 0) target = 0;
+	if (playback.duration > 0 && target > playback.duration) target = playback.duration;
+	seekPlayback(target);
+}
+
 export function initApp(mini = false): () => void {
 	if (started) return () => {};
 	started = true;

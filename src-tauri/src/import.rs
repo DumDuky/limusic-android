@@ -1178,7 +1178,9 @@ async fn add_all(
     while let Some(piece) = todo.pop_front() {
         before_youtube(state, gen, Ask::Write).await?;
         match state.it.playlist_add_many(client, playlist_id, piece).await {
-            Ok(()) => added.extend_from_slice(piece),
+            // The reply now also carries each added track's playlist handle; this importer only
+            // needs the ids it already had.
+            Ok(rows) => added.extend(rows.into_iter().map(|(id, _)| id)),
             Err(e) if pushed_back(&e) || matches!(e, innertube::Error::SessionExpired) => {
                 return Err(halt_for(state, e));
             }
